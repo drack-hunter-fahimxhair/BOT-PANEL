@@ -96,7 +96,7 @@ init(autoreset=True)
 
 # Free Fire auto account creator (optional module)
 try:
-    from ff_account import create_account_sync, DEFAULT_BIO as FF_DEFAULT_BIO
+    from ff_account import create_account_sync
     FF_CREATE_AVAILABLE = True
 except Exception as _ff_err:
     create_account_sync = None
@@ -4929,7 +4929,7 @@ USER_PANEL_HTML = '''<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/
             <div class="lm-step" data-step="2"><div class="lm-icon"><i class="fas fa-circle-notch"></i></div><span>Registering guest accounts</span></div>
             <div class="lm-step" data-step="3"><div class="lm-icon"><i class="fas fa-circle-notch"></i></div><span>Granting OAuth tokens</span></div>
             <div class="lm-step" data-step="4"><div class="lm-icon"><i class="fas fa-circle-notch"></i></div><span>Major Register & Login</span></div>
-            <div class="lm-step" data-step="5"><div class="lm-icon"><i class="fas fa-circle-notch"></i></div><span>Setting region & bio</span></div>
+            <div class="lm-step" data-step="5"><div class="lm-icon"><i class="fas fa-circle-notch"></i></div><span>Getting UID & password</span></div>
             <div class="lm-step" data-step="6"><div class="lm-icon"><i class="fas fa-circle-notch"></i></div><span>Finalizing all accounts</span></div>
         </div>
         <div class="lm-progress-container"><div class="lm-progress-bar" id="lmProgressBar"></div></div>
@@ -4988,29 +4988,13 @@ USER_PANEL_HTML = '''<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/
       <!-- ✅ AUTO MODE: Bot Name comes FIRST -->
       <div id="field-bot-name" style="display:none;">
         <label style="color:var(--gold2);font-weight:600;margin-bottom:6px;display:block;">Bot Name (prefix)</label>
-        <input type="text" name="bot_name" placeholder="e.g. MAHIR_TCP" value="{{ session.get('username','MAHIR') }}"/>
+        <input type="text" name="bot_name" placeholder="e.g. MAHIRㅤTCP" value="{{ session.get('username','MAHIR') }}"/>
       </div>
 
       <!-- ✅ Admin UID (always shown) -->
       <div id="field-admin-uid">
         <label style="color:var(--gold2);font-weight:600;margin-bottom:6px;display:block;">Admin UID</label>
         <input type="text" name="admin_uid" placeholder="e.g. 1120167200" required/>
-      </div>
-
-      <!-- ✅ AUTO MODE: Guild ID -->
-      <div id="field-guild-id" style="display:none;">
-        <label style="color:var(--gold2);font-weight:600;margin-bottom:6px;display:block;">Guild ID</label>
-        <input type="text" name="guild_id" placeholder="e.g. 3087207343 (optional)"/>
-      </div>
-
-      <!-- ✅ AUTO MODE: Server / Region -->
-      <div id="field-region" style="display:none;">
-        <label style="color:var(--gold2);font-weight:600;margin-bottom:6px;display:block;">Server / Region</label>
-        <select name="region" style="width:100%;padding:10px;border-radius:8px;background:#0a0a0f;color:#fff;border:1px solid rgba(245,200,66,.3);">
-          <option value="BD">BD — Bangladesh</option>
-          <option value="IND">IND — India</option>
-          <option value="PK">PK — Pakistan</option>
-        </select>
       </div>
 
       <!-- ✅ MANUAL MODE: Bot UID -->
@@ -5027,7 +5011,7 @@ USER_PANEL_HTML = '''<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/
 
       <!-- ✅ AUTO MODE: Status hint -->
       <div id="field-auto-status" style="display:none;" class="config-status">
-        <i class="fas fa-bolt"></i> Auto: Account create → Bio → Guild request → Bot file → Start
+        <i class="fas fa-bolt"></i> Auto: Account create → Bot file → Start
       </div>
 
       <button type="submit" class="btn btn-gold btn-block" id="deployBtn"><i class="fas fa-play"></i> Deploy Bot</button>
@@ -5048,16 +5032,12 @@ USER_PANEL_HTML = '''<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/
     if(mode === 'auto'){
       show('field-bot-name', true);
       show('field-admin-uid', true);
-      show('field-guild-id', true);
-      show('field-region', true);
       show('field-auto-status', true);
       show('field-bot-uid', false);
       show('field-bot-pw', false);
     } else {
       show('field-bot-name', false);
       show('field-admin-uid', true);
-      show('field-guild-id', false);
-      show('field-region', false);
       show('field-auto-status', false);
       show('field-bot-uid', true);
       show('field-bot-pw', true);
@@ -5229,41 +5209,36 @@ USER_PANEL_HTML = '''<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/
 {% endif %}
 
 <!-- Recreate Bot Modal -->
+<style>
+#recreateModal .rc-box{max-width:400px;padding:2px;border:0;border-radius:22px;background:linear-gradient(140deg,#22d3ee,#8b5cf6 50%,#ec4899);box-shadow:0 0 40px rgba(139,92,246,.45)}
+#recreateModal .rc-inner{background:#0d0b1f;border-radius:20px;padding:26px 20px 20px;text-align:center}
+#recreateModal .modal-close{color:#c4b5fd;z-index:1}
+#recreateModal .rc-icon{width:62px;height:62px;margin:0 auto 12px;border-radius:18px;display:grid;place-items:center;font-size:1.5rem;color:#fff;background:linear-gradient(135deg,#8b5cf6,#ec4899)}
+#recreateModal h3{margin:0 0 6px;font-size:1.25rem;color:#fff}
+#recreateModal .rc-note{margin:0 0 20px;font-size:.82rem;color:#a5b4fc}
+#recreateModal label{display:block;text-align:left;margin-bottom:8px;font-size:.85rem;font-weight:700;color:#67e8f9}
+#recreateModal .rc-input{width:100%;box-sizing:border-box;padding:14px;border-radius:12px;border:2px solid #3b3270;background:#07061a;color:#fff;font-size:1.05rem;font-weight:700}
+#recreateModal .rc-input:focus{outline:0;border-color:#22d3ee;box-shadow:0 0 0 4px rgba(34,211,238,.18)}
+#recreateModal .rc-btn{width:100%;margin-top:18px;padding:14px;border:0;border-radius:12px;cursor:pointer;font-size:1rem;font-weight:800;color:#fff;background:linear-gradient(90deg,#0891b2,#7c3aed,#db2777)}
+#recreateModal .rc-btn:disabled{opacity:.5;cursor:wait}
+</style>
 <div class="modal-overlay" id="recreateModal">
-  <div class="modal-box" style="max-width:420px;">
-    <button class="modal-close" onclick="closeRecreateModal()">&times;</button>
-    <div class="modal-title"><i class="fas fa-magic" style="color:var(--purple);"></i> Recreate Bot Account</div>
-    <p style="color:var(--muted);font-size:.82rem;margin-bottom:15px;">নতুন FF account create → bio → guild request → bot file + DB update → restart</p>
-    <form method="POST" action="/user/recreate_bot" onsubmit="return confirm('নতুন account create হবে এবং bot restart হবে। Continue?') && (this.querySelector('button').disabled=true, document.getElementById('recreate-overlay').style.display='block', true);">
-      <div style="margin-bottom:12px;">
-        <label style="color:var(--gold2);font-weight:600;display:block;margin-bottom:6px;font-size:.85rem;">Bot Name Prefix</label>
-        <input type="text" name="bot_name" value="MAHIR_TCP" placeholder="MAHIR_TCP" style="width:100%;padding:10px;border-radius:8px;background:#0a0a0f;color:#fff;border:1px solid rgba(245,200,66,.3);"/>
-      </div>
-      <div style="margin-bottom:12px;">
-        <label style="color:var(--gold2);font-weight:600;display:block;margin-bottom:6px;font-size:.85rem;">Guild ID (Optional)</label>
-        <input type="text" name="guild_id" placeholder="e.g., 3087207343" style="width:100%;padding:10px;border-radius:8px;background:#0a0a0f;color:#fff;border:1px solid rgba(245,200,66,.3);"/>
-      </div>
-      <div style="margin-bottom:20px;">
-        <label style="color:var(--gold2);font-weight:600;display:block;margin-bottom:6px;font-size:.85rem;">Server / Region</label>
-        <select name="region" style="width:100%;padding:10px;border-radius:8px;background:#0a0a0f;color:#fff;border:1px solid rgba(245,200,66,.3);">
-          <option value="BD">BD — Bangladesh</option>
-          <option value="IND">IND — India</option>
-          <option value="PK">PK — Pakistan</option>
-          <option value="ID">ID — Indonesia</option>
-          <option value="VN">VN — Vietnam</option>
-          <option value="TH">TH — Thailand</option>
-          <option value="SG">SG — Singapore</option>
-          <option value="BR">BR — Brazil</option>
-          <option value="NA">NA — North America</option>
-          <option value="US">US — United States</option>
-        </select>
-      </div>
-      <button type="submit" class="btn btn-gold btn-block" style="padding:12px;"><i class="fas fa-check"></i> Confirm & Recreate</button>
-    </form>
+  <div class="modal-box rc-box">
+    <div class="rc-inner">
+      <button type="button" class="modal-close" onclick="closeRecreateModal()">&times;</button>
+      <div class="rc-icon"><i class="fas fa-magic"></i></div>
+      <h3>Recreate Bot Account</h3>
+      <p class="rc-note">নতুন account তৈরি হবে, তারপর bot restart হবে</p>
+      <form method="POST" action="/user/recreate_bot" onsubmit="return confirm('নতুন account create হবে এবং bot restart হবে। Continue?') && (this.querySelector('button').disabled=true, document.getElementById('recreate-overlay').style.display='block', true);">
+        <label for="rcName">Nickname</label>
+        <input class="rc-input" id="rcName" type="text" name="bot_name" value="MAHIRㅤTCP" placeholder="MAHIRㅤTCP" required/>
+        <button type="submit" class="rc-btn"><i class="fas fa-bolt"></i> Recreate Now</button>
+      </form>
     <div id="recreate-overlay" style="display:none;margin-top:16px;padding:16px;border-radius:12px;background:rgba(139,92,246,.1);border:1px solid rgba(139,92,246,.4);text-align:center;">
       <div style="width:30px;height:30px;border:3px solid transparent;border-top-color:#8b5cf6;border-radius:50%;margin:0 auto 10px;animation:spin 1s linear infinite;"></div>
       <div style="font-weight:700;color:#c4b5fd;font-size:.85rem;">Creating account...</div>
       <div style="font-size:.75rem;color:#888;margin-top:4px;">This may take 30-90 seconds</div>
+    </div>
     </div>
   </div>
 </div>
@@ -7160,7 +7135,7 @@ def user_recreate_bot():
         flash('Auto-create module unavailable', 'error')
         return redirect(url_for('user_dashboard'))
 
-    bot_name = (request.form.get('bot_name') or 'MAHIR_TCP').strip().replace(' ', '_')
+    bot_name = (request.form.get('bot_name') or 'MAHIRㅤTCP').strip().replace(' ', '_')
     guild_id = (request.form.get('guild_id') or '').strip()
     region = (request.form.get('region') or get_default_region()).strip().upper() or 'BD'
 
