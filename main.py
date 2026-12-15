@@ -4988,7 +4988,7 @@ USER_PANEL_HTML = '''<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/
       <!-- ✅ AUTO MODE: Bot Name comes FIRST -->
       <div id="field-bot-name" style="display:none;">
         <label style="color:var(--gold2);font-weight:600;margin-bottom:6px;display:block;">Bot Name (prefix)</label>
-        <input type="text" name="bot_name" placeholder="e.g. MAHIRㅤTCP" value="{{ session.get('username','MAHIR') }}"/>
+        <input type="text" name="bot_name" placeholder="e.g. MAHIR_TCP" value="{{ session.get('username','MAHIR') }}"/>
       </div>
 
       <!-- ✅ Admin UID (always shown) -->
@@ -5231,7 +5231,7 @@ USER_PANEL_HTML = '''<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/
       <p class="rc-note">নতুন account তৈরি হবে, তারপর bot restart হবে</p>
       <form method="POST" action="/user/recreate_bot" onsubmit="return confirm('নতুন account create হবে এবং bot restart হবে। Continue?') && (this.querySelector('button').disabled=true, document.getElementById('recreate-overlay').style.display='block', true);">
         <label for="rcName">Nickname</label>
-        <input class="rc-input" id="rcName" type="text" name="bot_name" value="MAHIRㅤTCP" placeholder="MAHIRㅤTCP" required/>
+        <input class="rc-input" id="rcName" type="text" name="bot_name" value="MAHIR_TCP" placeholder="MAHIR_TCP" required/>
         <button type="submit" class="rc-btn"><i class="fas fa-bolt"></i> Recreate Now</button>
       </form>
     <div id="recreate-overlay" style="display:none;margin-top:16px;padding:16px;border-radius:12px;background:rgba(139,92,246,.1);border:1px solid rgba(139,92,246,.4);text-align:center;">
@@ -7135,7 +7135,7 @@ def user_recreate_bot():
         flash('Auto-create module unavailable', 'error')
         return redirect(url_for('user_dashboard'))
 
-    bot_name = (request.form.get('bot_name') or 'MAHIRㅤTCP').strip().replace(' ', '_')
+    bot_name = (request.form.get('bot_name') or 'MAHIR_TCP').strip().replace(' ', '_')
     guild_id = (request.form.get('guild_id') or '').strip()
     region = (request.form.get('region') or get_default_region()).strip().upper() or 'BD'
 
