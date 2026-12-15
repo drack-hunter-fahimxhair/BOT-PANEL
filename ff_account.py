@@ -1,16 +1,25 @@
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Free Fire guest account creator — used by main panel auto-deploy."""
-import os, json, time, uuid, random, asyncio, base64, ssl, hmac, hashlib, string
+"""
+Free Fire Guest Account Creator — MAHIR TCP WEB Compatible + CLI
+- Compatible with ff_account.py API: create_single_account / create_account_sync
+- Multi-region support via version_config + ChooseRegion
+- Auto Bio (UpdateSocialBasicInfo)
+- Auto Headpic Unlock & Equip (ClaimAvatarProficiencyAward + ChooseHeadPic -> 902000030)
+- Auto Emote Equip (ChooseEmote -> 909000001)
+- Optional Clan Join (RequestJoinClan)
+"""
+
+import os, json, time, uuid, random, asyncio, base64, ssl, hmac, hashlib, string, secrets
 from datetime import datetime
 from typing import Optional, Dict, Any
 
 try:
-    import httpx
     import aiohttp
     from Crypto.Cipher import AES
     from Crypto.Util.Padding import pad
 except ImportError:
-    httpx = aiohttp = AES = pad = None
+    aiohttp = AES = pad = None
 
 try:
     from google_play_scraper import app as play_scraper
@@ -28,9 +37,14 @@ try:
 except Exception:
     _CLAN_PB_AVAILABLE = False
 
+# ═══════════════════ CONSTANTS ═══════════════════
 AES_KEY = bytes([89, 103, 38, 116, 99, 37, 68, 69, 117, 104, 54, 37, 90, 99, 94, 56])
 AES_IV  = bytes([54, 111, 121, 90, 68, 114, 50, 50, 69, 51, 121, 99, 104, 106, 77, 37])
-KEYSTREAM = bytes([0x30,0x30,0x30,0x32,0x30,0x31,0x37,0x30,0x30,0x30,0x30,0x30,0x32,0x30,0x31,0x37,0x30,0x30,0x30,0x30,0x30,0x32,0x30,0x31,0x37,0x30,0x30,0x30,0x30,0x30,0x32,0x30])
+KEYSTREAM = bytes([
+    0x30,0x30,0x30,0x32,0x30,0x31,0x37,0x30,0x30,0x30,0x30,0x30,
+    0x32,0x30,0x31,0x37,0x30,0x30,0x30,0x30,0x30,0x32,0x30,0x31,
+    0x37,0x30,0x30,0x30,0x30,0x30,0x32,0x30
+])
 HEX_KEY = "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
 API_KEY = HEX_KEY.encode()
 
@@ -40,11 +54,47 @@ REGION_LANG = {
     "BR": "pt", "NA": "pt", "SG": "pt", "US": "pt",
 }
 
-DEFAULT_BIO = "[C][B]WEB : MAHIR.XO.JE [FFD700]TG : MAHIR0208"
+DEFAULT_BIO       = "[C][B]WEB : MAHIR.XO.JE [FFD700]TG : MAHIR0208"
+REG_AVATAR        = 102000007
+DEFAULT_HEADPIC   = 902000030
+EMOTE_PAYLOAD_HEX = "caf683222a25c7befeb51f59544db313"  # Slot 1 -> 909000001
+FALLBACK_APP_VER  = "1.132.21"
+FALLBACK_GOP_URL  = "https://ffmconnect.ppmainecoonghj.com"
+FALLBACK_CLIENT   = "https://clientbp.ppmainecoonghj.com"
+
+GGRE_HEX = (
+    "47475245010101006d020000b260ee08e1f86b4c57f9c70f86bba26ed5d1436bcf52e142db3249d9"
+    "05eded757764991ca31a8373cdd26eab91b80f3f1f6f262f4f10b895d7b6937ddba30a2719745389"
+    "0e9da49373f736c679b8254e2f8e1623e91084a5fdd5374fe478ff99e010834553fddeb0bec4018d"
+    "142e49df9bb236675b67e852f92a43586f7a7d4d0d7a197a1d4da32714dab4d069ad53214e2c33b3"
+    "877420a12459738c4c619cbd815fa878bbd104776bb3e1ac7818d5397b04a666ac57f682763ff2df"
+    "31bc2f846ddc7904f3dce1bda0c4b01f9698e9166f98c84f92640abe3f6317834a42e5c12573b468"
+    "42c1a6ea8fe6ca9c006dca48a2087e1f983dfb5692771e4a0b15b337ad669b1d08b40862b176bace"
+    "5331b49a767375b1a8469012aa70a67b55fe71b72478201d0b3ac7269c064c960361e92ee7ba8a42"
+    "cc6b582bf9b965fb388fa9172ad44c4b073ac23c02080a6bcd106b691ffdf4c7cf71e42f2063fcf1"
+    "96e9bddc5e85be1fe5048eb1b31b460efbb46d76195eef9904c4cba326f2e17ff51fec17dd965aa0"
+    "6dadd4ab07d6966e4a7c38e8afd66dfde56c872bb87516a8f7313c797e4d80e5ad4a5f7afad95c1e"
+    "0449254adae052e71a3fb98399f93ab30848e0d23252dd45e6fd41bc5fa7303dfb846a8fd713a003"
+    "2a0b0ae96dfba1bbe41d20abd8099e2cb7fccc329d25bd153029139ef05d090a5093ea557693c0a8"
+    "d491395b8a23ca844b3887dd5dfc29ac06f4b9be87883a793211b973465e2644c4f5de02b8ab0157"
+    "1401203fc2740423826858cc6da0194c195d27aac4ec4b9d23d506c1501d06440aca3fc180926d75"
+    "d4a004d3dff21eb4ea1e8c86e6c9627248eff953e1d192d5c8efc006a7e512388ef2ebdb72ee3ad"
+    "42d719f28e8f994e12ebf4c79f2ffe3abd7408ccd2236a7b89b2606247a732c10c4"
+)
+
 
 def _deps_ok():
-    return all(x is not None for x in (httpx, aiohttp, AES, pad))
+    return all(x is not None for x in (aiohttp, AES, pad))
 
+
+def _ssl_ctx():
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+# ═══════════════════ PROTOBUF HELPERS ═══════════════════
 def encode_varint(n: int) -> bytes:
     out = bytearray()
     if n < 0:
@@ -59,6 +109,7 @@ def encode_varint(n: int) -> bytes:
             break
     return bytes(out)
 
+
 def decode_varint(data, offset):
     result = 0
     shift = 0
@@ -70,6 +121,7 @@ def decode_varint(data, offset):
             return result, offset
         shift += 7
     return None, offset
+
 
 def decode_protobuf_2(data):
     result = {}
@@ -87,12 +139,12 @@ def decode_protobuf_2(data):
                 result[fn] = v
         elif wt == 2:
             length, offset = decode_varint(data, offset)
-            if length is None:
+            if length is None or offset + length > data_len:
                 break
             value = data[offset:offset + length]
             offset += length
             try:
-                s = value.decode('utf-8')
+                s = value.decode("utf-8")
                 result[fn] = s if s else value.hex()
             except UnicodeDecodeError:
                 nested = decode_protobuf_2(value)
@@ -104,6 +156,7 @@ def decode_protobuf_2(data):
         else:
             break
     return result
+
 
 def _parse_results_sync(results):
     out = {}
@@ -123,6 +176,7 @@ def _parse_results_sync(results):
         out[str(r.field)] = fd
     return out
 
+
 def decode_protobuf_dict(data: bytes) -> dict:
     if Parser is None:
         return {}
@@ -131,6 +185,7 @@ def decode_protobuf_dict(data: bytes) -> dict:
         return _parse_results_sync(parsed)
     except Exception:
         return {}
+
 
 def _encode_proto_std(fields):
     out = b""
@@ -145,6 +200,7 @@ def _encode_proto_std(fields):
                 v = v.encode()
             out += encode_varint((f << 3) | 2) + encode_varint(len(v)) + v
     return out
+
 
 def create_proto(fields) -> bytes:
     packet = bytearray()
@@ -165,30 +221,30 @@ def create_proto(fields) -> bytes:
             packet.extend(encode_varint((field << 3) | 2) + encode_varint(len(value)) + value)
     return bytes(packet)
 
+
 def encrypt_aes(hex_data: str) -> str:
     cipher = AES.new(AES_KEY, AES.MODE_CBC, AES_IV)
     return cipher.encrypt(pad(bytes.fromhex(hex_data), AES.block_size)).hex()
 
+
 def get_app_version():
     try:
         if play_scraper:
-            return play_scraper('com.dts.freefireth').get('version')
+            v = play_scraper("com.dts.freefireth").get("version")
+            if v:
+                return v
     except Exception:
         pass
-    return "1.132.9"
+    return FALLBACK_APP_VER
+
 
 def generate_signature(payload_str):
     return hmac.new(API_KEY, payload_str.encode(), hashlib.sha256).hexdigest()
 
-_client = None
-def _get_client():
-    global _client
-    if _client is None:
-        _client = httpx.AsyncClient(verify=False, timeout=15.0)
-    return _client
 
+# ═══════════════════ ASYNC API STEPS ═══════════════════
 async def version_config(region="BD"):
-    app_version = get_app_version()
+    app_version = await asyncio.to_thread(get_app_version)
     lang = REGION_LANG.get(region.upper(), "en")
     url = (
         f"https://version.ggwhitehawk.com/live/ver.php?version={app_version}&lang={lang}"
@@ -196,24 +252,28 @@ async def version_config(region="BD"):
         f"&whitelist_version=1.3.0&whitelist_sp_version=1.0.0"
     )
     try:
-        r = await _get_client().get(url)
-        j = r.json()
-        server_url = j.get("server_url")
-        remote_version = j.get("remote_version")
-        latest_release_version = j.get("latest_release_version")
-        gops = [u.strip() for u in j.get("gop_url", "").split(";") if u.strip()]
-        gop_1 = gops[0] if gops else "https://ffmconnect.ppmainecoonghj.com"
-        if not server_url:
-            return None
-        return latest_release_version, remote_version, server_url, gop_1, app_version
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
+            async with s.get(url, ssl=_ssl_ctx()) as r:
+                if r.status != 200:
+                    return None
+                j = json.loads(await r.text())
+                server_url = j.get("server_url")
+                remote_version = j.get("remote_version")
+                latest_release_version = j.get("latest_release_version")
+                gops = [u.strip() for u in j.get("gop_url", "").split(";") if u.strip()]
+                gop_1 = gops[0] if gops else FALLBACK_GOP_URL
+                if not server_url:
+                    return None
+                return latest_release_version, remote_version, server_url, gop_1, app_version
     except Exception:
         return None
+
 
 async def register_account(password, gop_url, app_version):
     connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())
     payload = json.dumps(
         {"app_id": 100067, "client_type": 2, "password": password, "source": 2},
-        separators=(',', ':'),
+        separators=(",", ":"),
     )
     headers = {
         "User-Agent": f"GarenaMSDK/4.0.44(SM-E135F ;Android 14;en;GB;app {app_version} 2019118525;)",
@@ -224,8 +284,8 @@ async def register_account(password, gop_url, app_version):
     try:
         async with aiohttp.ClientSession(connector=connector) as s:
             async with s.post(
-                f"{gop_url}/api/v2/oauth/guest:register",
-                headers=headers, data=payload,
+                f"{gop_url.rstrip('/')}/api/v2/oauth/guest:register",
+                headers=headers, data=payload, ssl=_ssl_ctx(),
                 timeout=aiohttp.ClientTimeout(total=15),
             ) as resp:
                 data = json.loads(await resp.text())
@@ -235,6 +295,7 @@ async def register_account(password, gop_url, app_version):
         pass
     return None
 
+
 async def grant_token(uid, password, gop_url, app_version):
     connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())
     payload = json.dumps(
@@ -243,7 +304,7 @@ async def grant_token(uid, password, gop_url, app_version):
             "device_id": f"02-{uuid.uuid4()}", "password": password,
             "response_type": "token", "uid": int(uid),
         },
-        separators=(',', ':'),
+        separators=(",", ":"),
     )
     headers = {
         "User-Agent": f"GarenaMSDK/4.0.44(SM-E135F ;Android 14;en;GB;app {app_version} 2019118525;)",
@@ -254,8 +315,8 @@ async def grant_token(uid, password, gop_url, app_version):
     try:
         async with aiohttp.ClientSession(connector=connector) as s:
             async with s.post(
-                f"{gop_url}/api/v2/oauth/guest/token:grant",
-                headers=headers, data=payload,
+                f"{gop_url.rstrip('/')}/api/v2/oauth/guest/token:grant",
+                headers=headers, data=payload, ssl=_ssl_ctx(),
                 timeout=aiohttp.ClientTimeout(total=15),
             ) as resp:
                 data = json.loads(await resp.text())
@@ -264,6 +325,7 @@ async def grant_token(uid, password, gop_url, app_version):
     except Exception:
         pass
     return None
+
 
 async def get_payload(access_token, open_id, platform, version, lang_code="en", region="BD"):
     region = (region or "BD").upper()
@@ -332,6 +394,45 @@ async def get_payload(access_token, open_id, platform, version, lang_code="en", 
     }
     return bytes.fromhex(encrypt_aes(create_proto(major_login_fields).hex()))
 
+
+async def major_register(release_v, access_token, open_id, name, game_version, login_url, lang_code="en"):
+    field14 = bytes(ord(c) ^ KEYSTREAM[i % 32] for i, c in enumerate(open_id))
+    fields = {
+        1: name, 2: access_token, 3: open_id, 5: REG_AVATAR, 6: 4, 7: 1, 13: 1,
+        14: field14, 15: lang_code, 16: 2, 20: game_version, 21: 1,
+        22: bytes.fromhex(GGRE_HEX),
+    }
+    proto = _encode_proto_std(fields)
+    payload = AES.new(AES_KEY, AES.MODE_CBC, AES_IV).encrypt(pad(proto, 16))
+    url = f"{login_url.rstrip('/')}/MajorRegister"
+    hdrs = {
+        "Accept": "*/*", "Authorization": "Bearer ",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "ReleaseVersion": f"{release_v}",
+        "User-Agent": "UnityPlayer/2018.4.12f1",
+        "X-GA": "v1 1", "X-GA-SV": str(int(time.time())),
+        "X-Unity-Version": "2018.4.12f1",
+    }
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
+            async with s.post(url, headers=hdrs, data=payload, ssl=_ssl_ctx()) as resp:
+                content = await resp.read()
+                if resp.status != 200 or not content:
+                    return None
+                for off in [0, 64, 48, 32, 16]:
+                    if off >= len(content):
+                        continue
+                    try:
+                        r = decode_protobuf_2(content[off:])
+                        if r and 3 in r:
+                            return {str(k): {"data": v} for k, v in r.items()}
+                    except Exception:
+                        pass
+                return None
+    except Exception:
+        return None
+
+
 async def major_login(payload, login_url, release_version):
     url = f"{login_url.rstrip('/')}/MajorLogin"
     req_headers = {
@@ -343,11 +444,8 @@ async def major_login(payload, login_url, release_version):
         "X-Unity-Version": "2018.4.12f1",
     }
     try:
-        ssl_context = ssl.create_default_context()
-        ssl_context.check_hostname = False
-        ssl_context.verify_mode = ssl.CERT_NONE
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-            async with session.post(url, headers=req_headers, data=payload, ssl=ssl_context) as response:
+            async with session.post(url, headers=req_headers, data=payload, ssl=_ssl_ctx()) as response:
                 content = await response.read()
                 if response.status != 200 or len(content) < 200:
                     return None
@@ -378,79 +476,6 @@ async def major_login(payload, login_url, release_version):
     except Exception:
         return None
 
-async def get_login_data(payload, jwt_token, server_url, release_version):
-    url = f"{server_url.rstrip('/')}/GetLoginData"
-    hdrs = {
-        "Accept": "*/*", "Authorization": f"Bearer {jwt_token}",
-        "Content-Type": "application/x-www-form-urlencoded",
-        "ReleaseVersion": f"{release_version}",
-        "User-Agent": "UnityPlayer/2018.4.12f1",
-        "X-GA": "v1 1", "X-GA-SV": str(int(time.time())),
-        "X-Unity-Version": "2018.4.12f1",
-    }
-    try:
-        ssl_ctx = ssl.create_default_context()
-        ssl_ctx.check_hostname = False
-        ssl_ctx.verify_mode = ssl.CERT_NONE
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as s:
-            async with s.post(url, headers=hdrs, data=payload, ssl=ssl_ctx) as r:
-                if r.status != 200:
-                    return None
-                content = await r.read()
-                for off in [0, 64, 48, 32, 80, 16, 128, 8]:
-                    if off >= len(content):
-                        continue
-                    c = decode_protobuf_dict(content[off:])
-                    if c and len(c) >= 3:
-                        return c
-                    c = decode_protobuf_2(content[off:])
-                    if c and len(c) >= 3:
-                        return {str(k): {"data": v} for k, v in c.items()}
-        return None
-    except Exception:
-        return None
-
-async def major_register(release_v, access_token, open_id, name, game_version, login_url, lang_code="en"):
-    field14 = bytes(ord(c) ^ KEYSTREAM[i % 32] for i, c in enumerate(open_id))
-    fields = {
-        1: name, 2: access_token, 3: open_id, 5: 102000007, 6: 4, 7: 1, 13: 1,
-        14: field14, 15: lang_code, 16: 2, 20: game_version, 21: 1,
-        22: bytes.fromhex(
-            "47475245010101006d020000b260ee08e1f86b4c57f9c70f86bba26ed5d1436bcf52e142db3249d905eded757764991ca31a8373cdd26eab91b80f3f1f6f262f4f10b895d7b6937ddba30a27197453890e9da49373f736c679b8254e2f8e1623e91084a5fdd5374fe478ff99e010834553fddeb0bec4018d142e49df9bb236675b67e852f92a43586f7a7d4d0d7a197a1d4da32714dab4d069ad53214e2c33b3877420a12459738c4c619cbd815fa878bbd104776bb3e1ac7818d5397b04a666ac57f682763ff2df31bc2f846ddc7904f3dce1bda0c4b01f9698e9166f98c84f92640abe3f6317834a42e5c12573b46842c1a6ea8fe6ca9c006dca48a2087e1f983dfb5692771e4a0b15b337ad669b1d08b40862b176bace5331b49a767375b1a8469012aa70a67b55fe71b72478201d0b3ac7269c064c960361e92ee7ba8a42cc6b582bf9b965fb388fa9172ad44c4b073ac23c02080a6bcd106b691ffdf4c7cf71e42f2063fcf196e9bddc5e85be1fe5048eb1b31b460efbb46d76195eef9904c4cba326f2e17ff51fec17dd965aa06dadd4ab07d6966e4a7c38e8afd66dfde56c872bb87516a8f7313c797e4d80e5ad4a5f7afad95c1e0449254adae052e71a3fb98399f93ab30848e0d23252dd45e6fd41bc5fa7303dfb846a8fd713a0032a0b0ae96dfba1bbe41d20abd8099e2cb7fccc329d25bd153029139ef05d090a5093ea557693c0a8d491395b8a23ca844b3887dd5dfc29ac06f4b9be87883a793211b973465e2644c4f5de02b8ab01571401203fc2740423826858cc6da0194c195d27aac4ec4b9d23d506c1501d06440aca3fc180926d75d4a004d3dff21eb4ea1e8c86e6c9627248eff953e1d192d5c8efc006a7e512388ef2ebdb72ee3ad42d719f28e8f994e12ebf4c79f2ffe3abd7408ccd2236a7b89b2606247a732c10c4"
-        ),
-    }
-    proto = _encode_proto_std(fields)
-    payload = AES.new(AES_KEY, AES.MODE_CBC, AES_IV).encrypt(pad(proto, 16))
-    url = f"{login_url.rstrip('/')}/MajorRegister"
-    hdrs = {
-        "Accept": "*/*", "Authorization": "Bearer ",
-        "Content-Type": "application/x-www-form-urlencoded",
-        "ReleaseVersion": f"{release_v}",
-        "User-Agent": "UnityPlayer/2018.4.12f1",
-        "X-GA": "v1 1", "X-GA-SV": str(int(time.time())),
-        "X-Unity-Version": "2018.4.12f1",
-    }
-    try:
-        ssl_ctx = ssl.create_default_context()
-        ssl_ctx.check_hostname = False
-        ssl_ctx.verify_mode = ssl.CERT_NONE
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
-            async with s.post(url, headers=hdrs, data=payload, ssl=ssl_ctx) as resp:
-                content = await resp.read()
-                if resp.status != 200 or not content:
-                    return None
-                for off in [0, 64, 48, 32, 16]:
-                    if off >= len(content):
-                        continue
-                    try:
-                        r = decode_protobuf_2(content[off:])
-                        if r and 3 in r:
-                            return {str(k): {"data": v} for k, v in r.items()}
-                    except Exception:
-                        pass
-                return None
-    except Exception:
-        return None
 
 async def choose_region(region, jwt_token, login_url, release_version):
     url = f"{login_url.rstrip('/')}/ChooseRegion"
@@ -466,55 +491,82 @@ async def choose_region(region, jwt_token, login_url, release_version):
         "X-Unity-Version": "2018.4.12f1",
     }
     try:
-        ssl_ctx = ssl.create_default_context()
-        ssl_ctx.check_hostname = False
-        ssl_ctx.verify_mode = ssl.CERT_NONE
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
-            async with s.post(url, data=payload, headers=hdrs, ssl=ssl_ctx) as r:
+            async with s.post(url, data=payload, headers=hdrs, ssl=_ssl_ctx()) as r:
                 return r.status
     except Exception:
         return None
+
+
+async def _post_client(server_url, endpoint, jwt_token, payload, release_version="OB55"):
+    base = (server_url or FALLBACK_CLIENT).rstrip("/")
+    url = f"{base}/{endpoint.lstrip('/')}"
+    headers = {
+        "Accept": "*/*",
+        "Accept-Encoding": "deflate, gzip",
+        "Authorization": f"Bearer {jwt_token}",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "ReleaseVersion": str(release_version or "OB55"),
+        "User-Agent": "UnityPlayer/2018.4.12f1",
+        "X-GA": "v1 1",
+        "X-GA-SV": str(int(time.time())),
+        "X-Unity-Version": "2018.4.12f1",
+    }
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as s:
+            async with s.post(url, headers=headers, data=payload, ssl=_ssl_ctx()) as r:
+                return r.status == 200
+    except Exception:
+        return False
+
 
 def create_bio_payload(bio_text):
     if not bio_text:
         bio_text = "hello"
     if len(bio_text) > 300:
         bio_text = bio_text[:300]
-    fields = {5: "", 6: "", 8: bio_text, 9: 1, 11: "", 12: "", 16: ""}
+    # Captured UpdateSocialBasicInfo format (OB55)
+    fields = {2: 17, 5: "", 6: "", 8: bio_text, 11: "", 12: "", 16: ""}
     return bytes.fromhex(encrypt_aes(create_proto(fields).hex()))
 
-async def change_bio(jwt_token, bio_text, server_url=None):
+
+async def change_bio(jwt_token, bio_text, server_url=None, release_version="OB55"):
     if not jwt_token or not bio_text:
         return False
-    base = (server_url or "https://clientbp.ggpolarbear.com").rstrip("/")
-    url = f"{base}/UpdateSocialBasicInfo"
-    headers = {
-        "Accept": "*/*", "Authorization": f"Bearer {jwt_token}",
-        "Content-Type": "application/x-www-form-urlencoded",
-        "ReleaseVersion": "OB55",
-        "User-Agent": "UnityPlayer/2018.4.12f1",
-        "X-GA": "v1 1", "X-GA-SV": str(int(time.time())),
-        "X-Unity-Version": "2018.4.12f1",
-    }
-    try:
-        payload = create_bio_payload(bio_text)
-        ssl_ctx = ssl.create_default_context()
-        ssl_ctx.check_hostname = False
-        ssl_ctx.verify_mode = ssl.CERT_NONE
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as s:
-            async with s.post(url, headers=headers, data=payload, ssl=ssl_ctx) as r:
-                return r.status == 200
-    except Exception:
+    payload = create_bio_payload(bio_text)
+    return await _post_client(server_url, "UpdateSocialBasicInfo", jwt_token, payload, release_version)
+
+
+async def claim_avatar_award(jwt_token, server_url=None, avatar_id=REG_AVATAR, release_version="OB55"):
+    if not jwt_token:
         return False
+    payload = bytes.fromhex(encrypt_aes(create_proto({1: int(avatar_id), 2: 1}).hex()))
+    return await _post_client(server_url, "ClaimAvatarProficiencyAward", jwt_token, payload, release_version)
+
+
+async def choose_headpic(jwt_token, server_url=None, headpic_id=DEFAULT_HEADPIC, release_version="OB55"):
+    if not jwt_token:
+        return False
+    payload = bytes.fromhex(encrypt_aes(create_proto({1: int(headpic_id)}).hex()))
+    return await _post_client(server_url, "ChooseHeadPic", jwt_token, payload, release_version)
+
+
+async def choose_emote(jwt_token, server_url=None, release_version="OB55"):
+    if not jwt_token:
+        return False
+    payload = bytes.fromhex(EMOTE_PAYLOAD_HEX)
+    return await _post_client(server_url, "ChooseEmote", jwt_token, payload, release_version)
+
 
 def _get_region_from_jwt(jwt_token):
     try:
-        p = jwt_token.split('.')[1]
-        p += '=' * (-len(p) % 4)
+        p = jwt_token.split(".")[1]
+        p += "=" * (-len(p) % 4)
         d = json.loads(base64.urlsafe_b64decode(p))
-        return (d.get('lock_region') or d.get('noti_region') or 'BD').upper()
+        return (d.get("lock_region") or d.get("noti_region") or "BD").upper()
     except Exception:
         return "BD"
+
 
 def _get_region_url(region):
     region = region.upper()
@@ -522,7 +574,8 @@ def _get_region_url(region):
         return "https://client.ind.freefiremobile.com"
     if region in ["BR", "US", "NA"]:
         return "https://client.us.freefiremobile.com"
-    return "https://clientbp.ggpolarbear.com"
+    return FALLBACK_CLIENT
+
 
 async def join_clan(jwt_token, clan_id):
     if not _CLAN_PB_AVAILABLE or not clan_id:
@@ -544,31 +597,34 @@ async def join_clan(jwt_token, clan_id):
             "Host": host, "Connection": "Keep-Alive",
             "Accept-Encoding": "gzip",
         }
-        ssl_ctx = ssl.create_default_context()
-        ssl_ctx.check_hostname = False
-        ssl_ctx.verify_mode = ssl.CERT_NONE
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
-            async with s.post(url, headers=hdrs, data=payload, ssl=ssl_ctx) as r:
+            async with s.post(url, headers=hdrs, data=payload, ssl=_ssl_ctx()) as r:
                 return r.status == 200
     except Exception:
         return False
 
+
 def _rand_suffix(n=6):
-    return ''.join(random.choices(string.ascii_uppercase + string.digits, k=n))
+    return "".join(random.choices(string.ascii_uppercase + string.digits, k=n))
 
-def _gf_field(ld, key, default=None):
-    if not ld:
-        return default
-    v = ld.get(str(key), {})
-    return v.get("data", default) if isinstance(v, dict) else (v if v is not None else default)
 
-async def create_single_account(name_prefix, custom_bio=None, guild_id="", region="BD"):
+# ═══════════════════ PANEL / WEB ENTRYPOINTS ═══════════════════
+async def create_single_account(
+    name_prefix,
+    custom_bio=None,
+    guild_id="",
+    region="BD",
+    custom_password=None,
+    equip_headpic=True,
+    equip_emote=True,
+):
     if not _deps_ok():
         return None
     try:
         region = (region or "BD").upper().strip()
         if region not in REGION_LANG:
             region = "BD"
+
         vc = await version_config(region)
         if not vc:
             return None
@@ -578,7 +634,7 @@ async def create_single_account(name_prefix, custom_bio=None, guild_id="", regio
         game_version = remote_v or app_version
         lang = REGION_LANG.get(region, "en")
 
-        bot_password = f"MAHIR_{_rand_suffix(6)}"
+        bot_password = custom_password if custom_password else f"MAHIR_{_rand_suffix(6)}"
         uid = await register_account(bot_password, gop_1, app_version)
         if not uid:
             return None
@@ -590,9 +646,6 @@ async def create_single_account(name_prefix, custom_bio=None, guild_id="", regio
         access_token = tok["access_token"]
         platform = tok.get("platform", 4)
 
-        major_payload = await get_payload(
-            access_token, open_id, platform, game_version, lang, region
-        )
         nickname_final = (
             f"{name_prefix}{_rand_suffix(3)}" if name_prefix else f"MAHIR•{_rand_suffix(5)}"
         )
@@ -643,12 +696,28 @@ async def create_single_account(name_prefix, custom_bio=None, guild_id="", regio
             server_url = _gd(10)
             acc_id_raw = _gd(1)
 
+        # 1) Auto Bio
         bio_to_set = custom_bio if custom_bio else DEFAULT_BIO
         await asyncio.sleep(0.5)
-        await change_bio(jwt_token, bio_to_set, server_url)
+        bio_ok = await change_bio(jwt_token, bio_to_set, server_url, release_v)
 
+        # 2) Heroic / Headpic Unlock + Equip (902000030)
+        headpic_ok = False
+        if equip_headpic:
+            await asyncio.sleep(0.4)
+            await claim_avatar_award(jwt_token, server_url, REG_AVATAR, release_v)
+            await asyncio.sleep(0.4)
+            headpic_ok = await choose_headpic(jwt_token, server_url, DEFAULT_HEADPIC, release_v)
+
+        # 3) Emote Equip (909000001)
+        emote_ok = False
+        if equip_emote:
+            await asyncio.sleep(0.4)
+            emote_ok = await choose_emote(jwt_token, server_url, release_v)
+
+        # 4) Optional Guild Join
         if guild_id:
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(0.8)
             await join_clan(jwt_token, guild_id)
 
         return {
@@ -658,18 +727,80 @@ async def create_single_account(name_prefix, custom_bio=None, guild_id="", regio
             "password": bot_password,
             "jwt_token": jwt_token,
             "region": region,
+            "server_url": server_url,
+            "bio_updated": bio_ok,
+            "headpic_equipped": headpic_ok,
+            "emote_equipped": emote_ok,
         }
     except Exception as e:
         print(f"[-] Create error: {e}")
         return None
 
-def create_account_sync(name_prefix, custom_bio=None, guild_id="", region="BD"):
-    """Sync wrapper for Flask."""
+
+def create_account_sync(
+    name_prefix,
+    custom_bio=None,
+    guild_id="",
+    region="BD",
+    custom_password=None,
+    equip_headpic=True,
+    equip_emote=True,
+):
+    """Sync wrapper for Flask / MAHIR TCP WEB."""
     if not _deps_ok():
-        print("[-] Missing deps: pip install httpx aiohttp pycryptodome protobuf-decoder google-play-scraper")
+        print("[-] Missing deps: pip install aiohttp pycryptodome protobuf-decoder google-play-scraper")
         return None
     try:
-        return asyncio.run(create_single_account(name_prefix, custom_bio, guild_id, region))
+        return asyncio.run(
+            create_single_account(
+                name_prefix=name_prefix,
+                custom_bio=custom_bio,
+                guild_id=guild_id,
+                region=region,
+                custom_password=custom_password,
+                equip_headpic=equip_headpic,
+                equip_emote=equip_emote,
+            )
+        )
     except Exception as e:
         print(f"[-] create_account_sync: {e}")
         return None
+
+
+# ═══════════════════ STANDALONE CLI MODE ═══════════════════
+if __name__ == "__main__":
+    print("=" * 60)
+    print("  MAHIR Account Creator (TCP WEB Engine + CLI)")
+    print("=" * 60)
+    reg = input("Region (BD/ME/IND/ID/BR etc., default BD): ").strip().upper() or "BD"
+    prefix = input("Nickname prefix (default MAHIR): ").strip() or "MAHIR"
+    bio = input("Bio (Enter for default): ").strip() or DEFAULT_BIO
+    guild = input("Guild ID (optional, Enter to skip): ").strip()
+    pw_mode = input("Password mode [1=Custom, 2=Random] (default 2): ").strip()
+    custom_pw = None
+    if pw_mode == "1":
+        custom_pw = input("Enter custom password: ").strip() or None
+    try:
+        cnt = max(1, int(input("How many accounts? (default 1): ").strip() or "1"))
+    except Exception:
+        cnt = 1
+
+    ok = 0
+    for i in range(1, cnt + 1):
+        print(f"\n[{i}/{cnt}] Creating account ({reg})...")
+        res = create_account_sync(prefix, bio, guild, reg, custom_password=custom_pw)
+        if res:
+            ok += 1
+            print(
+                f"✅ UID: {res['bot_uid']} | ACC_ID: {res['account_id']} | "
+                f"NAME: {res['nickname']} | BIO: {res['bio_updated']} | "
+                f"HEADPIC: {res['headpic_equipped']} | EMOTE: {res['emote_equipped']}"
+            )
+            with open("accounts.txt", "a", encoding="utf-8") as f:
+                f.write(json.dumps(res, ensure_ascii=False) + "\n")
+        else:
+            print("❌ Failed")
+        if i < cnt:
+            time.sleep(1.5)
+
+    print(f"\nDone: {ok}/{cnt} accounts created.")
