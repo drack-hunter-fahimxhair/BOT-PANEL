@@ -5274,14 +5274,21 @@ USER_PANEL_HTML = '''<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/
       <button onclick="updateBotCreds()" id="botCredsBtn" class="modal-btn modal-btn-save"><i class="fas fa-save"></i> Save Credentials & Restart</button>
     </div>
     <div class="card" style="margin-bottom:16px;background:rgba(0,0,0,.35);border:1px solid rgba(245,200,66,.12);border-radius:16px;padding:16px;">
-      <div class="card-title" style="margin-bottom:12px;"><i class="fas fa-user-friends"></i> Friend Management</div>
-      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px;">
-        <input type="text" id="friendUidInput" placeholder="Friend UID" style="flex:1;min-width:160px;background:rgba(0,0,0,.4);border:1px solid rgba(245,200,66,.2);color:#fff;padding:10px 12px;border-radius:10px;"/>
-        <button onclick="friendAction('add')" id="friendAddBtn" class="modal-btn modal-btn-action"><i class="fas fa-user-plus"></i> Add</button>
-        <button onclick="friendAction('remove')" id="friendRemoveBtn" class="modal-btn modal-btn-danger"><i class="fas fa-user-minus"></i> Remove</button>
-        <button onclick="friendAction('list')" id="friendListBtn" class="modal-btn modal-btn-info"><i class="fas fa-list"></i> List Friends</button>
+      <div class="card-title" style="margin-bottom:12px;"><i class="fas fa-user-cog"></i> Account Management</div>
+      <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:12px;">
+        <select id="acctAction" onchange="acctUpdateFields()" style="width:100%;background:rgba(0,0,0,.4);border:1px solid rgba(245,200,66,.2);color:#fff;padding:12px;border-radius:10px;font-size:.95rem;">
+          <option value="add">➕ Add Friend</option>
+          <option value="remove">➖ Remove Friend</option>
+          <option value="guild_join">🛡️ Join Guild</option>
+          <option value="guild_leave">🚪 Leave Guild</option>
+          <option value="equip_emote">🎭 Equip Emote</option>
+        </select>
+        <input type="text" id="acctTargetInput" placeholder="Friend UID" style="width:100%;background:rgba(0,0,0,.4);border:1px solid rgba(245,200,66,.2);color:#fff;padding:12px;border-radius:10px;"/>
+        <input type="text" id="acctGuildInput" placeholder="Guild ID" style="display:none;width:100%;background:rgba(0,0,0,.4);border:1px solid rgba(245,200,66,.2);color:#fff;padding:12px;border-radius:10px;"/>
+        <input type="text" id="acctEmoteInput" placeholder="Emote ID" style="display:none;width:100%;background:rgba(0,0,0,.4);border:1px solid rgba(245,200,66,.2);color:#fff;padding:12px;border-radius:10px;"/>
+        <button onclick="acctRun()" id="acctRunBtn" class="modal-btn modal-btn-action" style="width:100%;"><i class="fas fa-paper-plane"></i> Run</button>
       </div>
-      <div id="friendResult" class="modal-result-box" style="min-height:60px;max-height:180px;overflow-y:auto;">Result will appear here...</div>
+      <div id="friendResult" class="modal-result-box" style="min-height:60px;max-height:200px;overflow-y:auto;">Result will appear here...</div>
     </div>
     <div style="text-align:right;margin-top:8px;">
       <button onclick="closeAdminPanel()" class="modal-btn modal-btn-cancel"><i class="fas fa-times"></i> Close Panel</button>
@@ -5385,7 +5392,9 @@ function closeAdminPanel(){document.getElementById('adminModal').classList.remov
 document.getElementById('adminModal') && document.getElementById('adminModal').addEventListener('click',function(e){if(e.target===this)closeAdminPanel();});
 function updateAdminUIDs(){var input=document.getElementById('adminUidsInput').value;var uids=input.split(',').map(function(s){return s.trim();}).filter(function(s){return s;});if(!uids.length){showNotification('Enter UIDs','error');return;}var btn=document.getElementById('adminUidsBtn');setLoading(btn,true);fetch('/api/admin_uids',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uids:uids})}).then(function(r){return r.json();}).then(function(data){setLoading(btn,false);if(data.status==='success'){showNotification('Updated!','success');setTimeout(updateUI,3000);}else showNotification('Failed','error');});}
 function updateBotCreds(){var uid=document.getElementById('botUidInput').value.trim();var pw=document.getElementById('botPwInput').value.trim();if(!uid||!pw){showNotification('Fill both','error');return;}var btn=document.getElementById('botCredsBtn');setLoading(btn,true);fetch('/api/bot_creds',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:uid,pw:pw})}).then(function(r){return r.json();}).then(function(data){setLoading(btn,false);if(data.status==='success'){showNotification('Updated!','success');setTimeout(updateUI,3000);}else showNotification('Failed','error');});}
-function friendAction(action){var uid=document.getElementById('friendUidInput').value.trim();if(action!=='list'&&!uid){showNotification('Enter UID','error');return;}var btnMap={add:'friendAddBtn',remove:'friendRemoveBtn',list:'friendListBtn'};var btn=document.getElementById(btnMap[action]);setLoading(btn,true);var payload={action:action};if(uid)payload.uid=uid;document.getElementById('friendResult').innerHTML='Loading...';fetch('/api/friend',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}).then(function(r){return r.json();}).then(function(data){setLoading(btn,false);var t='';if(action==='list'){if(data.status==='success'&&data.friends){t='Friends:\\n'+(data.friends.length?data.friends.map(function(f,i){return (i+1)+'. '+f.name+' ('+f.uid+')';}).join('\\n'):'Empty');}else{t='Error: '+(data.message||'');}}else{t=JSON.stringify(data,null,2);}document.getElementById('friendResult').innerHTML=escapeHtml(t).replace(/\\n/g,'<br>');});}
+var ACCT_ACTIONS={add:{need:'target',ph:'Friend UID'},remove:{need:'target',ph:'Friend UID'},guild_join:{need:'guild',ph:'Guild ID'},guild_leave:{need:''},equip_emote:{need:'emote',ph:'Emote ID'}};
+function acctUpdateFields(){var a=document.getElementById('acctAction').value;var c=ACCT_ACTIONS[a];document.getElementById('acctTargetInput').style.display=c.need==='target'?'block':'none';document.getElementById('acctGuildInput').style.display=c.need==='guild'?'block':'none';document.getElementById('acctEmoteInput').style.display=c.need==='emote'?'block':'none';if(c.need==='target')document.getElementById('acctTargetInput').placeholder=c.ph;}
+function acctRun(){var a=document.getElementById('acctAction').value;var c=ACCT_ACTIONS[a];var payload={action:a};if(c.need==='target'){payload.friend_uid=document.getElementById('acctTargetInput').value.trim();if(!payload.friend_uid){showNotification('Enter Friend UID','error');return;}}if(c.need==='guild'){payload.guild_id=document.getElementById('acctGuildInput').value.trim();if(!payload.guild_id){showNotification('Enter Guild ID','error');return;}}if(c.need==='emote'){payload.emote_id=document.getElementById('acctEmoteInput').value.trim();if(!payload.emote_id){showNotification('Enter Emote ID','error');return;}}var btn=document.getElementById('acctRunBtn');var box=document.getElementById('friendResult');setLoading(btn,true);box.innerHTML='Loading...';fetch('/api/account_action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}).then(function(r){return r.json();}).then(function(data){setLoading(btn,false);var body=data.data!==undefined?data.data:data;var t=(typeof body==='string')?body:JSON.stringify(body,null,2);box.innerHTML='<pre style="white-space:pre-wrap;word-break:break-word;margin:0;">'+escapeHtml(t)+'</pre>';showNotification(data.status==='success'?'Done':'Failed',data.status==='success'?'success':'error');}).catch(function(e){setLoading(btn,false);box.innerHTML=escapeHtml('Error: '+e);});}
 
 function updateUI(){
   if(IS_BLOCKED) return;
@@ -8050,42 +8059,93 @@ def api_update_bot_creds():
         return jsonify({'status': 'error', 'message': str(e)}), 500
 
 
-@app.route('/api/friend', methods=['POST'])
-def api_friend():
-    data = request.json
-    action = data.get('action')
-    target_uid = data.get('uid')
+ACCOUNT_API_BASE = "https://mahir-accunt-management.vercel.app"
+
+# action -> (endpoint path, required extra param name or None)
+ACCOUNT_ACTIONS = {
+    'add':         ('/add',         'friend_uid'),
+    'remove':      ('/remove',      'friend_uid'),
+    'guild_join':  ('/guild_join',  'guild_id'),
+    'guild_leave': ('/guild_leave', None),
+    'equip_emote': ('/equip_emote', 'emote_id'),
+}
+
+
+def _get_bot_creds():
     m = get_monitor(session.get('user_id'))
     if not m:
-        return jsonify({'status': 'error', 'message': 'Not configured'}), 400
+        return None, None, ('Not configured', 400)
     try:
         with open(m.process_name, 'r', encoding='utf-8') as f:
             content = f.read()
-        match = re.search(r"Uid,\s*Pw\s*=\s*'([^']+)',\s*'([^']+)'", content)
-        if not match:
-            return jsonify({'status': 'error', 'message': 'Creds not found'}), 400
-        bot_uid, bot_pw = match.group(1), match.group(2)
-    except:
-        return jsonify({'status': 'error', 'message': 'Read error'}), 500
-    safe_uid = requests.utils.quote(str(bot_uid), safe='')
-    safe_pw = requests.utils.quote(str(bot_pw), safe='')
+    except Exception:
+        return None, None, ('Read error', 500)
+    match = re.search(r"Uid,\s*Pw\s*=\s*'([^']+)',\s*'([^']+)'", content)
+    if not match:
+        return None, None, ('Creds not found', 400)
+    return match.group(1), match.group(2), None
+
+
+def _call_account_api(path, params):
+    r = requests.get(ACCOUNT_API_BASE + path, params=params, timeout=25)
+    try:
+        body = r.json()
+    except ValueError:
+        body = r.text
+    return r.status_code, body
+
+
+@app.route('/api/account_action', methods=['POST'])
+def api_account_action():
+    if not session.get('user_id'):
+        return jsonify({'status': 'error', 'message': 'Login required'}), 401
+    data = request.get_json(silent=True) or {}
+    action = data.get('action')
+    if action not in ACCOUNT_ACTIONS:
+        return jsonify({'status': 'error', 'message': 'Invalid action'}), 400
+    bot_uid, bot_pw, err = _get_bot_creds()
+    if err:
+        return jsonify({'status': 'error', 'message': err[0]}), err[1]
+    path, extra = ACCOUNT_ACTIONS[action]
+    params = {'uid': bot_uid, 'password': bot_pw}
+    if extra:
+        val = str(data.get(extra) or '').strip()
+        if not val or not re.fullmatch(r'[0-9A-Za-z_-]{1,40}', val):
+            return jsonify({'status': 'error', 'message': 'Missing or invalid ' + extra}), 400
+        params[extra] = val
+    try:
+        code, body = _call_account_api(path, params)
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 502
+    return jsonify({'status': 'success' if code < 400 else 'error', 'http': code, 'data': body})
+
+
+@app.route('/api/friend', methods=['POST'])
+def api_friend():
+    """Legacy endpoint, now routed to the new account management API."""
+    data = request.get_json(silent=True) or {}
+    action = data.get('action')
+    bot_uid, bot_pw, err = _get_bot_creds()
+    if err:
+        return jsonify({'status': 'error', 'message': err[0]}), err[1]
+    params = {'uid': bot_uid, 'password': bot_pw}
     if action == 'list':
-        try:
-            r = requests.get(f"https://mahir-friend-web.vercel.app/friend_list?uid={safe_uid}&password={safe_pw}", timeout=25)
-            return jsonify(r.json()) if r.status_code == 200 else jsonify({'status': 'error', 'message': f'HTTP {r.status_code}'})
-        except Exception as e:
-            return jsonify({'status': 'error', 'message': str(e)})
-    elif action in ['add', 'remove']:
+        path = '/friend_list'
+    elif action in ('add', 'remove'):
+        target_uid = str(data.get('uid') or '').strip()
         if not target_uid:
             return jsonify({'status': 'error', 'message': 'Missing UID'}), 400
-        safe_t = requests.utils.quote(str(target_uid), safe='')
-        endpoint = 'add_friend' if action == 'add' else 'remove_friend'
-        try:
-            r = requests.get(f"https://mahir-friend-web.vercel.app/{endpoint}?uid={safe_uid}&password={safe_pw}&friend_uid={safe_t}", timeout=15)
-            return jsonify(r.json()) if r.status_code == 200 else jsonify({'status': 'error', 'message': f'HTTP {r.status_code}'})
-        except Exception as e:
-            return jsonify({'status': 'error', 'message': str(e)})
-    return jsonify({'status': 'error', 'message': 'Invalid action'}), 400
+        params['friend_uid'] = target_uid
+        path = '/' + action
+    else:
+        return jsonify({'status': 'error', 'message': 'Invalid action'}), 400
+    try:
+        code, body = _call_account_api(path, params)
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)})
+    if isinstance(body, dict):
+        return jsonify(body)
+    return jsonify({'status': 'success' if code < 400 else 'error', 'message': str(body)})
 
 
 # ============================================================
