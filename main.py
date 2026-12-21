@@ -24,6 +24,12 @@ from importlib.metadata import distributions
 import importlib
 
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__)) or "."
+try:
+    os.chdir(BASE_DIR)
+except Exception:
+    pass
+
 PHOTO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)) or ".", "photo")
 STATIC_PHOTO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)) or ".", "static", "photo")
 for _d in (PHOTO_DIR, STATIC_PHOTO_DIR):
@@ -243,6 +249,10 @@ def migrate_db():
         c = conn.cursor()
         c.execute("PRAGMA table_info(users)")
         cols = {row[1] for row in c.fetchall()}
+        if 'bot_name' not in cols:
+            c.execute('ALTER TABLE users ADD COLUMN bot_name TEXT')
+        if 'bot_name_uid' not in cols:
+            c.execute('ALTER TABLE users ADD COLUMN bot_name_uid TEXT')
         if 'key_limit' not in cols:
             c.execute('ALTER TABLE users ADD COLUMN key_limit INTEGER DEFAULT -1')
         if 'can_manage_db' not in cols:
@@ -263,6 +273,8 @@ def migrate_db():
             c.execute('ALTER TABLE users ADD COLUMN personal_notice_enabled INTEGER DEFAULT 0')
         if 'desired_bot_state' not in cols:
             c.execute("ALTER TABLE users ADD COLUMN desired_bot_state TEXT DEFAULT 'running'")
+        if 'profile_photo' not in cols:
+            c.execute('ALTER TABLE users ADD COLUMN profile_photo TEXT')
 
         # custom_links: section + sort_order for reorder & group titles
         try:
@@ -478,6 +490,22 @@ def list_photo_files():
     except Exception as e:
         print(f"[PHOTO] list error: {e}")
     return files
+
+
+def get_user_profile_photo(user_id):
+    try:
+        conn = get_db_connection()
+        c = conn.cursor()
+        c.execute('SELECT profile_photo FROM users WHERE id=?', (user_id,))
+        row = c.fetchone()
+        conn.close()
+        if row and row[0]:
+            fname = os.path.basename(str(row[0]).strip())
+            if os.path.isfile(os.path.join(PHOTO_DIR, fname)):
+                return f"/photo/{fname}", fname
+    except Exception:
+        pass
+    return get_logo_url(), ""
 
 
 def detect_missing_modules_from_text(text):
@@ -839,36 +867,685 @@ def check_all_expired_bots():
 threading.Thread(target=check_all_expired_bots, daemon=True).start()
 
 
-def update_bot_bio(uid, password, username=None, bio_text=None):
-    """Generate JWT then set bio via mahir-auto-bio-web"""
+# ============================================================
+#  DIRECT FREE FIRE ACCOUNT LAYER
+#  uid/pw (read from the bot's mahir.py copy)
+#    -> Garena OAuth -> MajorLogin -> JWT
+#    -> game-server calls: friend / guild / emote / bio / friend list
+#  Same endpoints + AES payloads that mahir.py uses. No third-party API.
+# ============================================================
+import asyncio as _ff_asyncio
+import importlib.util as _ff_ilu
+import base64 as _ff_b64
+import gzip as _ff_gzip
+import struct as _ff_struct
+
+try:
+    import urllib3 as _ff_urllib3
+    _ff_urllib3.disable_warnings(_ff_urllib3.exceptions.InsecureRequestWarning)
+except Exception:
+    pass
+
+try:
+    from Crypto.Cipher import AES as _FF_AES
+    from Crypto.Util.Padding import pad as _ff_pad, unpad as _ff_unpad
+    FF_DIRECT_AVAILABLE = True
+except Exception as _ff_crypto_err:
+    _FF_AES = None
+    FF_DIRECT_AVAILABLE = False
+    print(f"[FF] pycryptodome missing, direct account API disabled: {_ff_crypto_err}")
+
+FF_AES_KEY = b"4>!?DMF*4U+:T$.4"
+FF_AES_IV = b"tru1*eN!tIC.b}j~"
+FF_EMOTE_BINARY = bytes.fromhex("CAF683222A25C7BEFEB51F59544DB313")
+FF_OAUTH_URL = "https://100067.connect.garena.com/oauth/guest/token/grant"
+FF_OAUTH_SECRET = "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
+FF_PLAY_PACKAGE = "com.dts.freefireth"
+FF_VERSION_API = "https://version.ggwhitehawk.com/live/ver.php?version={v}&lang=fr&device=android&channel=android"
+FF_OAUTH_UA = "GarenaMSDK/4.0.19P9(SM-A515F ;Android 11;en;BD;)"
+FF_VERSION_TTL = 1800
+FF_SESSION_MARGIN = 300
+FF_FALLBACK_JWT_API = "https://mahir-jwt-generator.vercel.app/token"
+
+
+class FFError(Exception):
+    """Readable error for the panel (never contains the password)."""
+
+
+# ---------- tiny protobuf helpers (wire-compatible with mahir.py) ----------
+def _pb_varint(n):
+    n = int(n)
+    if n < 0:
+        n &= 0xFFFFFFFFFFFFFFFF
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _pb_build(fields):
+    """fields: ordered list of (field_number, int | str | bytes)."""
+    out = bytearray()
+    for fnum, val in fields:
+        if isinstance(val, bool):
+            val = int(val)
+        if isinstance(val, int):
+            out += _pb_varint((fnum << 3) | 0) + _pb_varint(val)
+        else:
+            raw = val.encode("utf-8") if isinstance(val, str) else bytes(val)
+            out += _pb_varint((fnum << 3) | 2) + _pb_varint(len(raw)) + raw
+    return bytes(out)
+
+
+def _ff_encrypt(data):
+    return _FF_AES.new(FF_AES_KEY, _FF_AES.MODE_CBC, FF_AES_IV).encrypt(_ff_pad(bytes(data), 16))
+
+
+def _pb_read_varint(buf, pos):
+    result, shift = 0, 0
+    while pos < len(buf):
+        byte = buf[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            break
+        shift += 7
+    return result, pos
+
+
+def _ff_deep_decode(data, strict=False):
+    """Protobuf bytes -> {field_no(str): value}. Same logic as mahir.py _deep_decode_protobuf."""
+    res, pos, n = {}, 0, len(data)
+    while pos < n:
+        tag, pos = _pb_read_varint(data, pos)
+        if pos > n:
+            return None if strict else res
+        wt, fn = tag & 7, tag >> 3
+        if strict and (fn <= 0 or fn > 500):
+            return None
+        if wt == 0:
+            val, pos = _pb_read_varint(data, pos)
+            res.setdefault(str(fn), []).append(val)
+        elif wt == 2:
+            length, pos = _pb_read_varint(data, pos)
+            if length < 0 or pos + length > n:
+                if strict:
+                    return None
+                break
+            chunk = data[pos:pos + length]
+            pos += length
+            is_str = False
+            try:
+                s = chunk.decode("utf-8")
+                if s and all((ord(ch) >= 32 and ord(ch) != 127) or ch in "\n\r\t" for ch in s):
+                    res.setdefault(str(fn), []).append(s)
+                    is_str = True
+            except Exception:
+                pass
+            if not is_str:
+                nested = None
+                try:
+                    nested = _ff_deep_decode(chunk, strict=True)
+                except Exception:
+                    nested = None
+                res.setdefault(str(fn), []).append(nested if nested else chunk.hex())
+        elif wt == 1:
+            if pos + 8 > n:
+                return None if strict else res
+            pos += 8
+            res.setdefault(str(fn), []).append("<64-bit>")
+        elif wt == 5:
+            if pos + 4 > n:
+                return None if strict else res
+            pos += 4
+            res.setdefault(str(fn), []).append("<32-bit>")
+        else:
+            if strict:
+                return None
+            break
+    if strict and pos != n:
+        return None
+    return {k: (v[0] if len(v) == 1 else v) for k, v in res.items()}
+
+
+def _ff_clean_name(raw):
+    if isinstance(raw, str):
+        if len(raw) > 8 and len(raw) % 2 == 0 and all(c in "0123456789abcdefABCDEF" for c in raw):
+            try:
+                dec = bytes.fromhex(raw).decode("utf-8", errors="ignore").strip()
+                if dec:
+                    return dec
+            except Exception:
+                pass
+        return raw.strip()
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(v, str):
+                try:
+                    dec = bytes.fromhex(v).decode("utf-8", errors="ignore").strip()
+                    if dec:
+                        return dec
+                except Exception:
+                    return str(v).strip()
+            return str(k).strip()
+    return "Unknown Player"
+
+
+FF_NICK_XOR_SECRET = b"1e5898ccb8dfdd921f9bdea848768b64a201"
+
+
+def _ff_decode_nickname(encoded):
+    if not encoded or not isinstance(encoded, str):
+        return ""
     try:
-        safe_uid = requests.utils.quote(str(uid), safe='')
-        safe_pw = requests.utils.quote(str(password), safe='')
-        jwt_url = f"https://mahir-jwt-generator.vercel.app/token?uid={safe_uid}&password={safe_pw}"
-        resp = requests.get(jwt_url, timeout=20)
-        if resp.status_code != 200:
-            print(f"[BIO] JWT generator HTTP {resp.status_code}")
-            return False
-        data = resp.json()
-        if data.get('status') != 'success':
-            print(f"[BIO] JWT status not success: {data.get('status')}")
-            return False
-        jwt_token = data.get('jwt_token')
-        if not jwt_token:
-            print("[BIO] No jwt_token in response")
-            return False
-        if not bio_text:
-            bio_text = get_auto_bio()
-        encoded_jwt = requests.utils.quote(jwt_token, safe='')
-        encoded_bio = requests.utils.quote(bio_text, safe='')
-        bio_url = f"https://mahir-auto-bio-web.vercel.app/api/bio?jwt={encoded_jwt}&bio={encoded_bio}"
-        bio_resp = requests.get(bio_url, timeout=20)
-        ok = bio_resp.status_code == 200
-        print(f"[BIO] Bio update {'OK' if ok else 'FAILED'} for UID {uid}")
-        return ok
+        raw = _ff_b64.b64decode(encoded)
+        dec = bytearray(b ^ FF_NICK_XOR_SECRET[i % len(FF_NICK_XOR_SECRET)] for i, b in enumerate(raw))
+        text = dec.decode("utf-8", errors="strict").strip()
+        if text and all(ord(c) >= 32 and ord(c) != 127 for c in text):
+            return text
+    except Exception:
+        pass
+    return encoded
+
+
+def _ff_jwt_payload(token):
+    try:
+        part = token.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        pl = json.loads(_ff_b64.urlsafe_b64decode(part).decode("utf-8"))
+        if isinstance(pl.get("nickname"), str):
+            pl["nickname"] = _ff_decode_nickname(pl["nickname"])
+        return pl
+    except Exception:
+        return {}
+
+
+# ---------- live version info (login server / OB / remote version) ----------
+_FF_VER = {"data": None, "ts": 0.0}
+_FF_VER_LOCK = threading.Lock()
+
+
+def ff_version_info(force=False):
+    now = time.time()
+    with _FF_VER_LOCK:
+        if _FF_VER["data"] and not force and now - _FF_VER["ts"] < FF_VERSION_TTL:
+            return _FF_VER["data"]
+        try:
+            from google_play_scraper import app as _gp_app
+            store_version = _gp_app(FF_PLAY_PACKAGE, lang="fr", country="CA").get("version")
+            if not store_version:
+                raise FFError("Play Store version not found")
+            r = requests.get(FF_VERSION_API.format(v=store_version), timeout=15)
+            r.raise_for_status()
+            j = r.json()
+            login_url = (j.get("server_url") or "").rstrip("/")
+            ob, remote = j.get("latest_release_version"), j.get("remote_version")
+            if not (login_url and ob and remote):
+                raise FFError("version API response incomplete")
+            if not login_url.startswith(("http://", "https://")):
+                login_url = "https://" + login_url
+            data = {
+                "login_url": login_url,
+                "client_url": login_url.replace("loginbp", "clientbp"),
+                "ob": str(ob), "remote": str(remote), "store": str(store_version),
+            }
+            _FF_VER["data"], _FF_VER["ts"] = data, now
+            return data
+        except Exception as e:
+            if _FF_VER["data"]:
+                print(f"[FF] version refresh failed, using cached copy: {e}")
+                _FF_VER["ts"] = now - FF_VERSION_TTL + 120
+                return _FF_VER["data"]
+            raise FFError(f"Could not load game version info: {e}")
+
+
+def ff_client_url(region, info):
+    r = (region or "BD").upper()
+    if r == "IND":
+        return "https://client.ind.freefiremobile.com"
+    if r in ("BR", "NA", "US"):
+        return "https://client.us.freefiremobile.com"
+    return info["client_url"]
+
+
+# ---------- login: uid/pw -> JWT ----------
+_FF_LOGIN_MODS = {}
+
+
+def _ff_login_module(bot_file=None):
+    """Load EncRypTMajoRLoGin the same way mahir.py does (bot's *_login.py, else phone.py, else pc.py)."""
+    base = os.path.abspath(USER_BOTS_DIR)
+    cands = []
+    if bot_file:
+        stem = os.path.splitext(os.path.basename(bot_file))[0]
+        cands.append(os.path.join(os.path.dirname(os.path.abspath(bot_file)), stem + "_login.py"))
+    cands += [os.path.join(base, "phone.py"), os.path.join(base, "pc.py")]
+    for path in cands:
+        if not os.path.exists(path):
+            continue
+        try:
+            mtime = os.path.getmtime(path)
+            cached = _FF_LOGIN_MODS.get(path)
+            if cached and cached[0] == mtime:
+                return cached[1]
+            if base not in sys.path:
+                sys.path.insert(0, base)
+            name = "ff_login_" + re.sub(r"\W", "_", os.path.basename(path)) + "_" + str(int(mtime))
+            spec = _ff_ilu.spec_from_file_location(name, path)
+            mod = _ff_ilu.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if hasattr(mod, "EncRypTMajoRLoGin"):
+                _FF_LOGIN_MODS[path] = (mtime, mod)
+                return mod
+        except (Exception, SystemExit) as e:
+            print(f"[FF] login module {os.path.basename(path)} not usable: {e}")
+    return None
+
+
+def _ff_run_async(coro, timeout=60):
+    box = {}
+
+    def runner():
+        try:
+            box["v"] = _ff_asyncio.run(coro)
+        except BaseException as e:
+            box["e"] = e
+
+    t = threading.Thread(target=runner, daemon=True)
+    t.start()
+    t.join(timeout)
+    if "e" in box:
+        raise box["e"]
+    if "v" not in box:
+        raise FFError("login step timed out")
+    return box["v"]
+
+
+def _ff_oauth(uid, pw):
+    try:
+        r = requests.post(
+            FF_OAUTH_URL,
+            headers={"Host": "100067.connect.garena.com", "User-Agent": FF_OAUTH_UA,
+                     "Content-Type": "application/x-www-form-urlencoded",
+                     "Accept-Encoding": "gzip, deflate, br", "Connection": "close"},
+            data={"uid": uid, "password": pw, "response_type": "token", "client_type": "2",
+                  "client_secret": FF_OAUTH_SECRET, "client_id": "100067"},
+            timeout=15,
+        )
+        j = r.json()
+    except Exception as e:
+        raise FFError(f"Garena OAuth unreachable: {type(e).__name__}")
+    oid, at = j.get("open_id"), j.get("access_token")
+    plat = j.get("main_active_platform") or j.get("platform")
+    if r.status_code != 200 or not oid or not at:
+        raise FFError("Garena rejected this UID/password (check credentials or rate limit)")
+    return oid, at, (str(plat) if plat is not None else None)
+
+
+def _ff_parse_major_login(raw):
+    """Port of mahir.py DecRypTMajoRLoGin -> dict(account_uid, region, token, url)."""
+    buf = raw
+    try:
+        buf = _ff_unpad(_FF_AES.new(FF_AES_KEY, _FF_AES.MODE_CBC, FF_AES_IV).decrypt(buf), 16)
+    except Exception:
+        pass
+
+    def dec_vr(b, off):
+        res, sh, st = 0, 0, off
+        while True:
+            if off >= len(b):
+                raise IndexError("oob")
+            x = b[off]
+            off += 1
+            res += (x & 0x7F) << sh
+            sh += 7
+            if x < 0x80:
+                break
+        return res, off - st
+
+    def dec_proto(b):
+        off, parts, bl = 0, [], len(b)
+        try:
+            while off < bl:
+                it, vl = dec_vr(b, off)
+                off += vl
+                wt, fn = it & 7, it >> 3
+                if wt == 0:
+                    val, vl = dec_vr(b, off)
+                    off += vl
+                elif wt == 2:
+                    ln, vl = dec_vr(b, off)
+                    off += vl
+                    if off + ln > bl:
+                        return None
+                    val = b[off:off + ln]
+                    off += ln
+                elif wt == 5:
+                    if off + 4 > bl:
+                        return None
+                    val = _ff_struct.unpack_from("<I", b, off)[0]
+                    off += 4
+                elif wt == 1:
+                    if off + 8 > bl:
+                        return None
+                    val = _ff_struct.unpack_from("<Q", b, off)[0]
+                    off += 8
+                else:
+                    return None
+                parts.append((fn, wt, val))
+            return parts
+        except Exception:
+            return None
+
+    def to_dict(parts):
+        d = {}
+        for fn, wt, v in parts:
+            if wt == 2:
+                try:
+                    v = v.decode("utf-8")
+                except Exception:
+                    pass
+            d[fn] = v
+        return d
+
+    parsed = dec_proto(buf)
+    fields = to_dict(parsed) if parsed else None
+    if not fields:
+        for o in range(len(buf)):
+            p = dec_proto(buf[o:])
+            if p:
+                d = to_dict(p)
+                if 1 in d or 8 in d or 10 in d:
+                    fields = d
+                    break
+    if not fields or not fields.get(8):
+        raise FFError("MajorLogin returned no token (account banned, wrong password or stale game version)")
+    return {
+        "account_uid": int(fields.get(1, 0) or 0),
+        "region": str(fields.get(2, "") or ""),
+        "token": str(fields.get(8, "")),
+        "url": str(fields.get(10, "") or ""),
+    }
+
+
+def _ff_direct_login(uid, pw, bot_file):
+    info = ff_version_info()
+    mod = _ff_login_module(bot_file)
+    if mod is None:
+        raise FFError("phone.py / pc.py not found next to main.py (needed for direct login)")
+    oid, at, plat = _ff_oauth(uid, pw)
+    setter = getattr(mod, "set_platform_override", None)
+    try:
+        if setter:
+            setter(plat or "4")
+        payload = _ff_run_async(mod.EncRypTMajoRLoGin(oid, at, info["remote"]))
+    finally:
+        if setter:
+            try:
+                setter(None)
+            except Exception:
+                pass
+    if not payload:
+        raise FFError("login payload builder returned nothing")
+    headers = {
+        "Accept": "*/*", "Authorization": "Bearer ", "Content-Type": "application/x-www-form-urlencoded",
+        "ReleaseVersion": info["ob"],
+        "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+        "X-GA": "v1 1", "X-GA-SV": str(int(time.time())), "X-Unity-Version": "2018.4.12f1",
+    }
+    try:
+        r = requests.post(info["login_url"] + "/MajorLogin", data=payload, headers=headers,
+                          timeout=15, verify=False)
+    except Exception as e:
+        raise FFError(f"MajorLogin unreachable: {type(e).__name__}")
+    if r.status_code != 200:
+        raise FFError(f"MajorLogin HTTP {r.status_code}")
+    raw = r.content
+    if len(raw) < 200:
+        raise FFError("MajorLogin rejected (banned account / bad token / stale game version)")
+    parsed = _ff_parse_major_login(raw[64:] if len(raw) > 64 else raw)
+    return parsed["token"], parsed["region"], parsed["account_uid"], "direct"
+
+
+def _ff_fallback_login(uid, pw):
+    try:
+        r = requests.get(FF_FALLBACK_JWT_API, params={"uid": uid, "password": pw}, timeout=20)
+        j = r.json()
+    except Exception as e:
+        raise FFError(f"fallback JWT API unreachable: {type(e).__name__}")
+    if r.status_code != 200 or j.get("status") != "success" or not j.get("jwt_token"):
+        raise FFError("fallback JWT API refused the login")
+    tok = j["jwt_token"]
+    pl = _ff_jwt_payload(tok)
+    region = pl.get("noti_region") or pl.get("lock_region") or "BD"
+    return tok, str(region), int(pl.get("account_id") or 0), "fallback-api"
+
+
+_FF_SESSIONS = {}
+_FF_LOCKS = {}
+_FF_LOCKS_GUARD = threading.Lock()
+
+
+def _ff_lock_for(uid):
+    with _FF_LOCKS_GUARD:
+        lk = _FF_LOCKS.get(uid)
+        if lk is None:
+            lk = _FF_LOCKS[uid] = threading.Lock()
+        return lk
+
+
+def ff_forget(uid):
+    _FF_SESSIONS.pop(str(uid), None)
+
+
+def ff_session(uid, pw, bot_file=None, force=False):
+    """Return a live session dict (jwt, region, account_id, nickname...). Cached until ~5 min before JWT expiry."""
+    if not FF_DIRECT_AVAILABLE:
+        raise FFError("pycryptodome is not installed")
+    uid, pw = str(uid).strip(), str(pw).strip()
+    if not uid or not pw:
+        raise FFError("bot UID/password missing")
+    with _ff_lock_for(uid):
+        s = _FF_SESSIONS.get(uid)
+        if s and not force and s["pw"] == pw and s["expires"] - time.time() > FF_SESSION_MARGIN:
+            return s
+        try:
+            token, region, acc_id, source = _ff_direct_login(uid, pw, bot_file)
+        except FFError as direct_err:
+            print(f"[FF] direct login failed for {uid}: {direct_err} -> trying fallback API")
+            try:
+                token, region, acc_id, source = _ff_fallback_login(uid, pw)
+            except FFError as fb_err:
+                raise FFError(f"{direct_err}; fallback: {fb_err}")
+        pl = _ff_jwt_payload(token)
+        s = {
+            "uid": uid, "pw": pw, "jwt": token,
+            "region": (pl.get("noti_region") or pl.get("lock_region") or region or "BD").upper(),
+            "account_id": int(pl.get("account_id") or acc_id or uid or 0),
+            "nickname": str(pl.get("nickname") or "").strip(),
+            "expires": float(pl.get("exp") or (time.time() + 6 * 3600)),
+            "source": source, "created": time.time(),
+        }
+        _FF_SESSIONS[uid] = s
+        return s
+
+
+# ---------- game-server calls ----------
+def _ff_post(sess, endpoint, body, ctype="application/x-www-form-urlencoded", ua=None):
+    info = ff_version_info()
+    base = ff_client_url(sess["region"], info).rstrip("/")
+    headers = {
+        "Authorization": f"Bearer {sess['jwt']}",
+        "X-Unity-Version": "2018.4.11f1", "X-GA": "v1 1", "ReleaseVersion": info["ob"],
+        "Content-Type": ctype,
+        "User-Agent": ua or "Dalvik/2.1.0 (Linux; Android 9)",
+        "Connection": "Keep-Alive",
+    }
+    try:
+        r = requests.post(f"{base}/{endpoint}", headers=headers, data=body, timeout=15, verify=False)
+    except Exception as e:
+        raise FFError(f"{endpoint}: server unreachable ({type(e).__name__})")
+    return r.status_code, r.content
+
+
+def ff_call(uid, pw, bot_file, endpoint, body, **kw):
+    """POST with automatic re-login once if the JWT was rejected."""
+    sess = ff_session(uid, pw, bot_file)
+    status, raw = _ff_post(sess, endpoint, body, **kw)
+    if status in (401, 403):
+        sess = ff_session(uid, pw, bot_file, force=True)
+        status, raw = _ff_post(sess, endpoint, body, **kw)
+    return sess, status, raw
+
+
+def _ff_digits(val, label):
+    v = str(val or "").strip()
+    if not v.isdigit() or not (3 <= len(v) <= 20):
+        raise FFError(f"{label} must be digits only")
+    return int(v)
+
+
+def _ff_result(ok, message, **extra):
+    d = {"ok": bool(ok), "message": message}
+    d.update(extra)
+    return d
+
+
+def ff_action(uid, pw, bot_file, action, params=None, known_clan_id=None):
+    """Run one account action. Returns {'ok', 'message', ...}. Raises FFError on login/validation problems."""
+    p = params or {}
+    if action in ("add", "remove"):
+        target = _ff_digits(p.get("friend_uid"), "Friend UID")
+        sess = ff_session(uid, pw, bot_file)
+        if str(target) == str(sess["account_id"]):
+            raise FFError("That is the bot's own UID")
+        fields = [(1, sess["account_id"]), (2, target)]
+        if action == "add":
+            fields.append((3, 1))
+        endpoint = "RequestAddingFriend" if action == "add" else "RemoveFriend"
+        sess, status, raw = ff_call(uid, pw, bot_file, endpoint, _ff_encrypt(_pb_build(fields)))
+        done = "Friend request sent" if action == "add" else "Friend removed"
+        return _ff_result(status == 200, done if status == 200 else f"HTTP {status}", http=status, target=str(target))
+
+    if action in ("guild_join", "guild_leave"):
+        raw_id = str(p.get("guild_id") or "").strip()
+        if action == "guild_join":
+            clan = _ff_digits(raw_id, "Guild ID")
+        else:
+            cand = raw_id or str(known_clan_id or "")
+            clan = int(cand) if cand.isdigit() else 0
+        endpoint = "RequestJoinClan" if action == "guild_join" else "QuitClan"
+        body = _ff_encrypt(_pb_build([(1, clan)]) if clan else b"")
+        sess, status, raw = ff_call(uid, pw, bot_file, endpoint, body, ua="Dalvik/2.1.0 (Linux; U; Android 11; ASUS_Z01QD Build/PI)")
+        if action == "guild_join":
+            msg = "Join request sent" if status == 200 else f"HTTP {status}"
+        else:
+            msg = "Left the guild" if status == 200 else f"HTTP {status}"
+        return _ff_result(status == 200, msg, http=status, guild_id=str(clan or ""))
+
+    if action == "equip_emote":
+        sess, status, raw = ff_call(uid, pw, bot_file, "ChooseEmote", FF_EMOTE_BINARY,
+                                    ua="UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)")
+        return _ff_result(status == 200, "Emote equipped" if status == 200 else f"HTTP {status}", http=status)
+
+    if action == "bio":
+        text = str(p.get("bio") or "").strip()
+        if not text:
+            raise FFError("Bio text is empty")
+        text = text[:300]
+        body = _ff_encrypt(_pb_build([(5, ""), (6, ""), (8, text), (9, 1), (11, ""), (12, ""), (16, "")]))
+        sess, status, raw = ff_call(uid, pw, bot_file, "UpdateSocialBasicInfo", body,
+                                    ua="UnityPlayer/2018.4.12f1")
+        return _ff_result(status == 200, "Bio updated" if status == 200 else f"HTTP {status}", http=status)
+
+    if action == "friend_list":
+        sess, status, raw = ff_call(uid, pw, bot_file, "GetFriend",
+                                    _ff_encrypt(bytes.fromhex("080110011001")),
+                                    ctype="application/octet-stream", ua="Dalvik/2.1.0 (Linux; Android 11)")
+        if status != 200:
+            return _ff_result(False, f"HTTP {status}", http=status, friends=[], total=0)
+        if raw[:2] == b"\x1f\x8b":
+            raw = _ff_gzip.decompress(raw)
+        decoded = _ff_deep_decode(raw) or {}
+        entries = decoded.get("1", [])
+        if isinstance(entries, dict):
+            entries = [entries]
+        elif not isinstance(entries, list):
+            entries = []
+        me = str(sess["account_id"])
+        friends = []
+        for e in entries:
+            if not isinstance(e, dict) or "1" not in e:
+                continue
+            f_uid = str(e.get("1", "")).strip()
+            if not f_uid.isdigit() or int(f_uid) <= 1000000 or f_uid == me:
+                continue
+            friends.append({"uid": f_uid, "name": _ff_clean_name(e.get("3", "Unknown")) or "Unknown",
+                            "level": e.get("8", 1) if isinstance(e.get("8", 1), int) else 1})
+        return _ff_result(True, f"{len(friends)} friends", http=status, friends=friends, total=len(friends))
+
+    raise FFError("Unknown action")
+
+
+# ---------- keep panel + DB in sync with the real account ----------
+def ff_sync_identity(user_id, uid, pw, bot_file=None, force=True):
+    """Login (JWT) and push nickname/uid/region into the monitor + DB so every page shows the new bot name."""
+    sess = ff_session(uid, pw, bot_file, force=force)
+    name = sess["nickname"]
+    with monitors_lock:
+        m = monitors.get(user_id)
+    changed = True
+    if m is not None:
+        with m.lock:
+            changed = (name and m.bot_name != name)
+            m.bot_uid = str(sess["account_id"] or uid)
+            m.bot_region = sess["region"]
+            if name:
+                m.bot_name = name
+    if name and changed:
+        try:
+            conn = get_db_connection()
+            conn.execute("UPDATE users SET bot_name=?, bot_name_uid=? WHERE id=?", (name, str(uid), user_id))
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            print(f"[FF] could not store bot_name: {e}")
+    return sess
+
+
+def after_account_change(user_id, uid, pw, bot_file=None, old_uid=None, bio_text=None):
+    """Run in a background thread after UID/PW changed: drop old JWT, refresh name, set bio."""
+    try:
+        if old_uid:
+            ff_forget(old_uid)
+        ff_forget(uid)
+        time.sleep(1)
+        ff_sync_identity(user_id, uid, pw, bot_file, force=True)
+    except Exception as e:
+        print(f"[FF] identity sync failed for user {user_id}: {e}")
+    try:
+        update_bot_bio(uid, pw, bot_file=bot_file, bio_text=bio_text)
+    except Exception as e:
+        print(f"[BIO] {e}")
+
+
+def update_bot_bio(uid, password, username=None, bio_text=None, bot_file=None, user_id=None):
+    """Set the bot bio straight on the game server (JWT from uid/pw)."""
+    try:
+        text = bio_text or get_auto_bio()
+        res = ff_action(uid, password, bot_file, "bio", {"bio": text})
+        print(f"[BIO] Bio update {'OK' if res['ok'] else 'FAILED'} for UID {uid}: {res['message']}")
+        return bool(res["ok"])
     except Exception as e:
         print(f"[BIO] Error: {e}")
         return False
+
 
 
 # ============================================================
@@ -921,6 +1598,7 @@ class ProcessMonitor:
         self.temp_pfp_url = "N/A"
 
         self.desired_state = self._load_desired_state()
+        self._load_cached_name()
         self.last_restart_reason = None
 
         self.auto_restart_running = False
@@ -942,6 +1620,47 @@ class ProcessMonitor:
         except Exception:
             pass
         return 'running'
+
+    def _load_cached_name(self):
+        """Last known nickname for THIS account (ignored when the stored name belongs to another uid)."""
+        try:
+            conn = get_db_connection()
+            c = conn.cursor()
+            c.execute('SELECT bot_name, bot_name_uid, bot_uid FROM users WHERE id=?', (self.user_id,))
+            row = c.fetchone()
+            conn.close()
+            if row and row[0] and row[1] and str(row[1]) == str(row[2]):
+                self.bot_name = row[0]
+        except Exception:
+            pass
+
+    def reset_live_info(self):
+        """Call when the bot account changes so no stale name/uid/region survives."""
+        with self.lock:
+            self.bot_name = "N/A"; self.bot_uid = "N/A"; self.bot_region = "N/A"
+            self.bot_clan_id = "N/A"; self.bot_server = "N/A"; self.bot_chat_server = "N/A"
+            self.bot_by = "N/A"; self.banner_received = False; self.account_info_found = False
+        try:
+            conn = get_db_connection()
+            conn.execute('UPDATE users SET bot_name=NULL, bot_name_uid=NULL WHERE id=?', (self.user_id,))
+            conn.commit(); conn.close()
+        except Exception:
+            pass
+
+    def mark_crashed(self):
+        code = None
+        with self.lock:
+            if self.process is not None:
+                code = self.process.poll()
+            self.is_running = False
+            self.bot_status = "🔴 CRASHED"
+        try:
+            conn = get_db_connection()
+            conn.execute('UPDATE users SET bot_pid=NULL, bot_status="crashed" WHERE id=?', (self.user_id,))
+            conn.commit(); conn.close()
+        except Exception:
+            pass
+        print(f"⚠️ Bot process for user {self.user_id} is down (exit={code})")
 
     def _save_desired_state(self, state):
         self.desired_state = state
@@ -1745,6 +2464,7 @@ def _start_all_eligible_bots():
         except Exception as e:
             print(f"Start error user {user_id}: {e}")
             fail += 1
+        time.sleep(BOT_START_STAGGER)
 
     print(f"🚀 Start summary: success={success}, failed={fail}, skipped={skipped}")
     return success, fail, skipped
@@ -1757,8 +2477,9 @@ def reset_all_bots():
       2) Delete expired bot files
       3) Start all eligible bots
     """
-    result = rebuild_all_bot_files(delete_expired=True)
-    success, fail, skipped = _start_all_eligible_bots()
+    with REBUILD_LOCK:
+        result = rebuild_all_bot_files(delete_expired=True)
+        success, fail, skipped = _start_all_eligible_bots()
 
     print(f"✅ Reset All complete: rebuilt={result['updated']}, "
           f"expired_deleted={result['deleted_expired']}, "
@@ -5273,20 +5994,73 @@ USER_PANEL_HTML = '''<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/
       </div>
       <button onclick="updateBotCreds()" id="botCredsBtn" class="modal-btn modal-btn-save"><i class="fas fa-save"></i> Save Credentials & Restart</button>
     </div>
-    <div class="card" style="margin-bottom:16px;background:rgba(0,0,0,.35);border:1px solid rgba(245,200,66,.12);border-radius:16px;padding:16px;">
+    <div class="card am-card" style="margin-bottom:16px;background:rgba(0,0,0,.35);border:1px solid rgba(245,200,66,.12);border-radius:16px;padding:16px;">
+      <style>
+        .am-wrap{display:flex;flex-direction:column;gap:14px}
+        .am-id{display:flex;align-items:center;gap:12px;padding:12px;border-radius:14px;background:linear-gradient(135deg,rgba(0,217,245,.10),rgba(133,64,245,.14));border:1px solid rgba(0,217,245,.2)}
+        .am-av{width:46px;height:46px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:1.15rem;color:#fff;background:linear-gradient(135deg,#00d9f5,#8540f5);flex:0 0 auto}
+        .am-id-main{flex:1;min-width:0}
+        .am-name{font-weight:800;font-size:1.02rem;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+        .am-meta{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+        .am-chip{font-size:.7rem;padding:3px 9px;border-radius:999px;background:rgba(0,0,0,.4);border:1px solid rgba(255,255,255,.1);color:#cfd6e4;white-space:nowrap}
+        .am-chip.ok{color:#4ade80;border-color:rgba(74,222,128,.35)}
+        .am-chip.bad{color:#f87171;border-color:rgba(248,113,113,.35)}
+        .am-ref{width:36px;height:36px;border-radius:10px;border:1px solid rgba(255,255,255,.12);background:rgba(0,0,0,.35);color:#cfd6e4;cursor:pointer;flex:0 0 auto}
+        .am-ref:active{transform:scale(.94)}
+        .am-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+        @media(max-width:520px){.am-grid{grid-template-columns:repeat(3,1fr)}}
+        .am-tile{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:12px 4px;border-radius:12px;background:rgba(0,0,0,.35);border:1px solid rgba(245,200,66,.14);color:#aeb6c6;font-size:.72rem;font-weight:600;cursor:pointer;text-align:center;transition:all .15s}
+        .am-tile i{font-size:1.15rem}
+        .am-tile.on{border-color:#f5c842;background:rgba(245,200,66,.13);color:#fff;box-shadow:0 0 0 1px rgba(245,200,66,.25) inset}
+        .am-panel{padding:14px;border-radius:14px;background:rgba(0,0,0,.3);border:1px solid rgba(245,200,66,.14)}
+        .am-ptitle{font-weight:800;color:#fff;font-size:.98rem;display:flex;align-items:center;gap:8px}
+        .am-ptitle i{color:#f5c842}
+        .am-pdesc{color:#8f98aa;font-size:.78rem;margin:4px 0 12px}
+        .am-lbl{display:block;font-size:.72rem;color:#aeb6c6;margin:10px 0 6px}
+        .am-in{width:100%;box-sizing:border-box;background:rgba(0,0,0,.45);border:1px solid rgba(245,200,66,.22);color:#fff;padding:12px;border-radius:10px;font-size:.95rem;font-family:inherit;outline:none}
+        .am-in:focus{border-color:#00d9f5}
+        .am-run{width:100%;margin-top:14px;padding:13px;border:0;border-radius:12px;font-weight:800;font-size:.95rem;color:#fff;cursor:pointer;background:linear-gradient(135deg,#00d9f5,#8540f5)}
+        .am-run:disabled{opacity:.55;cursor:wait}
+        .am-res{display:flex;align-items:flex-start;gap:10px;padding:12px 14px;border-radius:12px;font-size:.88rem;word-break:break-word}
+        .am-res.ok{background:rgba(74,222,128,.1);border:1px solid rgba(74,222,128,.3);color:#86efac}
+        .am-res.bad{background:rgba(248,113,113,.1);border:1px solid rgba(248,113,113,.3);color:#fca5a5}
+        .am-load{padding:12px;color:#aeb6c6;font-size:.88rem}
+        .am-fl-top{display:flex;gap:8px;align-items:center;margin-bottom:8px}
+        .am-fl{max-height:300px;overflow-y:auto;display:flex;flex-direction:column;gap:6px}
+        .am-fr{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:12px;background:rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.06)}
+        .am-fa{width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:.85rem;color:#fff;background:linear-gradient(135deg,#8540f5,#00d9f5);flex:0 0 auto}
+        .am-fi{flex:1;min-width:0}
+        .am-fn{color:#fff;font-weight:700;font-size:.85rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+        .am-fu{color:#8f98aa;font-size:.72rem;margin-top:2px}
+        .am-ib{width:32px;height:32px;border-radius:9px;border:1px solid rgba(255,255,255,.1);background:rgba(0,0,0,.4);color:#cfd6e4;cursor:pointer;flex:0 0 auto}
+        .am-ib.bad{color:#f87171}
+        .am-empty{padding:16px;text-align:center;color:#8f98aa;font-size:.85rem}
+        .am-hist{display:flex;flex-direction:column;gap:6px}
+        .am-hrow{display:flex;gap:8px;align-items:center;font-size:.74rem;color:#8f98aa}
+        .am-hrow b{color:#cfd6e4;font-weight:600}
+        .am-dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto;background:#4ade80}
+        .am-dot.bad{background:#f87171}
+      </style>
       <div class="card-title" style="margin-bottom:12px;"><i class="fas fa-user-cog"></i> Account Management</div>
-      <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:12px;">
-        <select id="acctAction" onchange="acctUpdateFields()" style="width:100%;background:rgba(0,0,0,.4);border:1px solid rgba(245,200,66,.2);color:#fff;padding:12px;border-radius:10px;font-size:.95rem;">
-          <option value="add">➕ Add Friend</option>
-          <option value="remove">➖ Remove Friend</option>
-          <option value="guild_join">🛡️ Join Guild</option>
-          <option value="guild_leave">🚪 Leave Guild</option>
-        </select>
-        <input type="text" id="acctTargetInput" placeholder="Friend UID" style="width:100%;background:rgba(0,0,0,.4);border:1px solid rgba(245,200,66,.2);color:#fff;padding:12px;border-radius:10px;"/>
-        <input type="text" id="acctGuildInput" placeholder="Guild ID" style="display:none;width:100%;background:rgba(0,0,0,.4);border:1px solid rgba(245,200,66,.2);color:#fff;padding:12px;border-radius:10px;"/>
-        <button onclick="acctRun()" id="acctRunBtn" class="modal-btn modal-btn-action" style="width:100%;"><i class="fas fa-paper-plane"></i> Run</button>
+      <div class="am-wrap">
+        <div class="am-id">
+          <div class="am-av" id="amAv">?</div>
+          <div class="am-id-main">
+            <div class="am-name" id="amName">Loading...</div>
+            <div class="am-meta">
+              <span class="am-chip" id="amUid">UID ---</span>
+              <span class="am-chip" id="amReg">---</span>
+              <span class="am-chip" id="amSt">---</span>
+              <span class="am-chip" id="amClan">Guild ---</span>
+            </div>
+          </div>
+          <button type="button" class="am-ref" onclick="amIdent(true)" title="Refresh"><i class="fas fa-sync-alt"></i></button>
+        </div>
+        <div class="am-grid" id="amGrid"></div>
+        <div class="am-panel" id="amPanel"></div>
+        <div id="amOut"></div>
+        <div class="am-hist" id="amHist"></div>
       </div>
-      <div id="friendResult" class="modal-result-box" style="min-height:60px;max-height:200px;overflow-y:auto;">Result will appear here...</div>
     </div>
     <div style="text-align:right;margin-top:8px;">
       <button onclick="closeAdminPanel()" class="modal-btn modal-btn-cancel"><i class="fas fa-times"></i> Close Panel</button>
@@ -5383,16 +6157,184 @@ document.getElementById('recreateModal').addEventListener('click',function(e){if
 function openAdminPanel(){
   document.getElementById('adminModal').classList.add('active');
   fetch('/api/admin_uids').then(function(r){return r.json();}).then(function(d){if(d.uids)document.getElementById('adminUidsInput').value=d.uids.join(', ');}).catch(function(){});
+  if(typeof amInit==='function')amInit();
   fetch('/api/bot_creds').then(function(r){return r.json();}).then(function(d){document.getElementById('botUidInput').value=d.uid||'';document.getElementById('botPwInput').value=d.pw||'';}).catch(function(){});
   fetch('/api/status').then(function(r){return r.json();}).then(function(data){if(data.error)return;var s=function(id,v){var el=document.getElementById(id);if(el)el.innerHTML=v||'---';};s('adminLiveUid',escapeHtml(data.bot_uid));s('adminLiveName',escapeHtml(data.bot_name));s('adminLiveRegion',escapeHtml(data.bot_region));s('adminLiveClanId',escapeHtml(data.bot_clan_id));s('adminLiveStatus',data.bot_status||'Offline');s('adminLiveServer',escapeHtml(data.bot_server));s('adminLiveChat',escapeHtml(data.bot_chat_server));}).catch(function(){});
 }
 function closeAdminPanel(){document.getElementById('adminModal').classList.remove('active');}
 document.getElementById('adminModal') && document.getElementById('adminModal').addEventListener('click',function(e){if(e.target===this)closeAdminPanel();});
 function updateAdminUIDs(){var input=document.getElementById('adminUidsInput').value;var uids=input.split(',').map(function(s){return s.trim();}).filter(function(s){return s;});if(!uids.length){showNotification('Enter UIDs','error');return;}var btn=document.getElementById('adminUidsBtn');setLoading(btn,true);fetch('/api/admin_uids',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uids:uids})}).then(function(r){return r.json();}).then(function(data){setLoading(btn,false);if(data.status==='success'){showNotification('Updated!','success');setTimeout(updateUI,3000);}else showNotification('Failed','error');});}
-function updateBotCreds(){var uid=document.getElementById('botUidInput').value.trim();var pw=document.getElementById('botPwInput').value.trim();if(!uid||!pw){showNotification('Fill both','error');return;}var btn=document.getElementById('botCredsBtn');setLoading(btn,true);fetch('/api/bot_creds',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:uid,pw:pw})}).then(function(r){return r.json();}).then(function(data){setLoading(btn,false);if(data.status==='success'){showNotification('Updated!','success');setTimeout(updateUI,3000);}else showNotification('Failed','error');});}
-var ACCT_ACTIONS={add:{need:'target',ph:'Friend UID'},remove:{need:'target',ph:'Friend UID'},guild_join:{need:'guild',ph:'Guild ID'},guild_leave:{need:''}};
-function acctUpdateFields(){var a=document.getElementById('acctAction').value;var c=ACCT_ACTIONS[a];document.getElementById('acctTargetInput').style.display=c.need==='target'?'block':'none';document.getElementById('acctGuildInput').style.display=c.need==='guild'?'block':'none';if(c.need==='target')document.getElementById('acctTargetInput').placeholder=c.ph;}
-function acctRun(){var a=document.getElementById('acctAction').value;var c=ACCT_ACTIONS[a];var payload={action:a};if(c.need==='target'){payload.friend_uid=document.getElementById('acctTargetInput').value.trim();if(!payload.friend_uid){showNotification('Enter Friend UID','error');return;}}if(c.need==='guild'){payload.guild_id=document.getElementById('acctGuildInput').value.trim();if(!payload.guild_id){showNotification('Enter Guild ID','error');return;}}var btn=document.getElementById('acctRunBtn');var box=document.getElementById('friendResult');setLoading(btn,true);box.innerHTML='Loading...';fetch('/api/account_action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}).then(function(r){return r.json();}).then(function(data){setLoading(btn,false);var body=data.data!==undefined?data.data:data;var t=(typeof body==='string')?body:JSON.stringify(body,null,2);box.innerHTML='<pre style="white-space:pre-wrap;word-break:break-word;margin:0;">'+escapeHtml(t)+'</pre>';showNotification(data.status==='success'?'Done':'Failed',data.status==='success'?'success':'error');}).catch(function(e){setLoading(btn,false);box.innerHTML=escapeHtml('Error: '+e);});}
+function updateBotCreds(){var uid=document.getElementById('botUidInput').value.trim();var pw=document.getElementById('botPwInput').value.trim();if(!uid||!pw){showNotification('Fill both','error');return;}var btn=document.getElementById('botCredsBtn');setLoading(btn,true);fetch('/api/bot_creds',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:uid,pw:pw})}).then(function(r){return r.json();}).then(function(data){setLoading(btn,false);if(data.status==='success'){showNotification('Updated!','success');setTimeout(updateUI,3000);amAfterCreds();}else showNotification('Failed','error');});}
+var AM={cur:'add',busy:false,friends:[],hist:[],tries:0};
+var AM_ORDER=['add','remove','friend_list','guild_join','guild_leave','equip_emote'];
+var AM_DEF={
+ add:{t:'Add Friend',ic:'fa-user-plus',d:'Send a friend request from the bot account.',f:[{k:'friend_uid',l:'Friend UID',ph:'e.g. 1234567890',m:'n'}],b:'Send Request'},
+ remove:{t:'Remove Friend',ic:'fa-user-minus',d:'Remove a player from the bot friend list.',f:[{k:'friend_uid',l:'Friend UID',ph:'e.g. 1234567890',m:'n'}],b:'Remove Friend',c:'Remove this friend?'},
+ friend_list:{t:'Friend List',ic:'fa-users',d:'Load every friend of the bot account.',f:[],b:'Load Friends'},
+ guild_join:{t:'Join Guild',ic:'fa-shield-alt',d:'Send a join request to a guild.',f:[{k:'guild_id',l:'Guild ID',ph:'e.g. 3000000000',m:'n'}],b:'Join Guild'},
+ guild_leave:{t:'Leave Guild',ic:'fa-sign-out-alt',d:'Leave the current guild. The Guild ID is optional.',f:[{k:'guild_id',l:'Guild ID (optional)',ph:'auto-detect',m:'n',opt:1}],b:'Leave Guild',c:'Leave the guild now?'},
+ equip_emote:{t:'Equip Emote',ic:'fa-smile',d:'Equip the bot emote.',f:[],b:'Equip Emote'}
+};
+function amEl(id){return document.getElementById(id);}
+function amEsc(v){return escapeHtml(String(v==null?'':v));}
+function amInit(){
+ var g=amEl('amGrid');if(!g)return;
+ if(!g.getAttribute('data-ready')){
+  var h='';
+  for(var i=0;i<AM_ORDER.length;i++){var k=AM_ORDER[i],d=AM_DEF[k];h+='<button type="button" class="am-tile" data-k="'+k+'"><i class="fas '+d.ic+'"></i><span>'+d.t+'</span></button>';}
+  g.innerHTML=h;g.setAttribute('data-ready','1');
+  g.onclick=function(e){var t=e.target.closest?e.target.closest('.am-tile'):null;if(t)amSelect(t.getAttribute('data-k'));};
+  amEl('amOut').onclick=amOutClick;
+  amSelect(AM.cur);
+ }
+ AM.tries=0;amIdent(false);
+}
+function amSelect(k){
+ AM.cur=k;var d=AM_DEF[k];
+ var ts=document.querySelectorAll('.am-tile');
+ for(var i=0;i<ts.length;i++){if(ts[i].getAttribute('data-k')===k)ts[i].classList.add('on');else ts[i].classList.remove('on');}
+ var h='<div class="am-ptitle"><i class="fas '+d.ic+'"></i> '+d.t+'</div><div class="am-pdesc">'+d.d+'</div>';
+ for(var j=0;j<d.f.length;j++){
+  var f=d.f[j];h+='<label class="am-lbl" for="amF_'+f.k+'">'+f.l+'</label>';
+  if(f.area)h+='<textarea id="amF_'+f.k+'" class="am-in" rows="3" maxlength="'+f.max+'" placeholder="'+f.ph+'"></textarea>';
+  else h+='<input id="amF_'+f.k+'" class="am-in" type="text" '+(f.m==='n'?'inputmode="numeric" ':'')+'autocomplete="off" placeholder="'+f.ph+'"/>';
+ }
+ h+='<button type="button" class="am-run" id="amRun" onclick="amRun()"><i class="fas fa-bolt"></i> '+d.b+'</button>';
+ amEl('amPanel').innerHTML=h;amEl('amOut').innerHTML='';
+}
+function amBusy(b){AM.busy=b;var r=amEl('amRun');if(r)r.disabled=b;}
+function amOut(h){amEl('amOut').innerHTML=h;}
+function amRun(){
+ if(AM.busy)return;
+ var k=AM.cur,d=AM_DEF[k],p={action:k};
+ for(var i=0;i<d.f.length;i++){
+  var f=d.f[i],el=amEl('amF_'+f.k),v=(el.value||'').trim();
+  if(!v&&!f.opt){showNotification(f.l+' is required','error');el.focus();return;}
+  if(v&&f.m==='n'&&!/^[0-9]{3,20}$/.test(v)){showNotification(f.l+': digits only','error');el.focus();return;}
+  p[f.k]=v;
+ }
+ if(d.c&&!confirm(d.c))return;
+ amPost(p,function(res){amDone(k,res);});
+}
+function amPost(p,cb){
+ amBusy(true);amOut('<div class="am-load"><i class="fas fa-circle-notch fa-spin"></i> Working...</div>');
+ fetch('/api/account_action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)})
+  .then(function(r){return r.json();})
+  .then(function(res){amBusy(false);cb(res);})
+  .catch(function(){amBusy(false);cb({status:'error',message:'Network error'});});
+}
+function amDone(k,res){
+ var ok=res.status==='success';
+ amHist(AM_DEF[k].t,ok,res.message);
+ if(k==='friend_list'&&ok&&res.data&&res.data.friends){AM.friends=res.data.friends;amShell();showNotification(res.data.total+' friends loaded','success');amIdent(false);return;}
+ amOut('<div class="am-res '+(ok?'ok':'bad')+'"><i class="fas '+(ok?'fa-check-circle':'fa-exclamation-circle')+'"></i><span>'+amEsc(res.message||(ok?'Done':'Failed'))+'</span></div>');
+ showNotification(ok?'Done':'Failed',ok?'success':'error');
+ amIdent(false);
+}
+function amShell(){
+ amOut('<div class="am-fl-top"><input id="amQ" class="am-in" type="search" placeholder="Search name or UID" oninput="amList()"/><span class="am-chip" id="amCnt">0</span></div><div class="am-fl" id="amFl"></div>');
+ amList();
+}
+function amList(){
+ var qe=amEl('amQ'),q=qe?qe.value.toLowerCase():'';
+ var L=AM.friends.filter(function(f){return !q||String(f.name).toLowerCase().indexOf(q)>-1||String(f.uid).indexOf(q)>-1;});
+ var c=amEl('amCnt');if(c)c.textContent=L.length+' / '+AM.friends.length;
+ var h='';
+ for(var i=0;i<L.length;i++){
+  var f=L[i],n=String(f.name||'?');
+  h+='<div class="am-fr"><div class="am-fa">'+amEsc(n.charAt(0).toUpperCase())+'</div><div class="am-fi"><div class="am-fn">'+amEsc(n)+'</div><div class="am-fu">'+amEsc(f.uid)+' &middot; Lv '+amEsc(f.level)+'</div></div>'
+   +'<button type="button" class="am-ib" data-a="copy" data-uid="'+amEsc(f.uid)+'" title="Copy UID"><i class="fas fa-copy"></i></button>'
+   +'<button type="button" class="am-ib bad" data-a="rm" data-uid="'+amEsc(f.uid)+'" title="Remove"><i class="fas fa-user-minus"></i></button></div>';
+ }
+ if(!h)h='<div class="am-empty">'+(AM.friends.length?'No match':'No friends found')+'</div>';
+ var fl=amEl('amFl');if(fl)fl.innerHTML=h;
+}
+function amOutClick(e){
+ var b=e.target.closest?e.target.closest('.am-ib'):null;if(!b)return;
+ var uid=b.getAttribute('data-uid'),a=b.getAttribute('data-a');
+ if(a==='copy'){amCopy(uid);return;}
+ if(a==='rm'){
+  if(AM.busy||!confirm('Remove '+uid+' from the friend list?'))return;
+  amBusy(true);
+  fetch('/api/account_action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',friend_uid:uid})})
+   .then(function(r){return r.json();})
+   .then(function(res){amBusy(false);var ok=res.status==='success';amHist('Remove Friend',ok,res.message);showNotification(ok?'Friend removed':(res.message||'Failed'),ok?'success':'error');
+    if(ok){AM.friends=AM.friends.filter(function(f){return String(f.uid)!==String(uid);});amList();}})
+   .catch(function(){amBusy(false);showNotification('Network error','error');});
+ }
+}
+function amCopy(t){
+ if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(function(){showNotification('UID copied','success');});return;}
+ var x=document.createElement('textarea');x.value=t;document.body.appendChild(x);x.select();try{document.execCommand('copy');showNotification('UID copied','success');}catch(e){}document.body.removeChild(x);
+}
+function amHist(t,ok,m){
+ AM.hist.unshift({t:t,ok:ok,m:m||'',at:new Date().toLocaleTimeString()});
+ if(AM.hist.length>5)AM.hist.length=5;
+ var h='';
+ for(var i=0;i<AM.hist.length;i++){var x=AM.hist[i];h+='<div class="am-hrow"><span class="am-dot'+(x.ok?'':' bad')+'"></span><b>'+amEsc(x.t)+'</b><span>'+amEsc(x.m)+'</span><span style="margin-left:auto">'+amEsc(x.at)+'</span></div>';}
+ amEl('amHist').innerHTML=h;
+}
+function amIdent(manual){
+ fetch('/api/account_overview'+(manual?'?refresh=1':'')).then(function(r){return r.json();}).then(function(d){
+  if(d.status!=='success'){amEl('amName').textContent=d.message||'Not configured';return;}
+  var nm=(d.name&&d.name!=='N/A')?d.name:'';
+  amEl('amName').textContent=nm||'Loading name...';
+  amEl('amAv').textContent=nm?nm.charAt(0).toUpperCase():'?';
+  amEl('amUid').textContent='UID '+(d.uid&&d.uid!=='N/A'?d.uid:'---');
+  amEl('amReg').textContent=(d.region&&d.region!=='N/A')?d.region:'---';
+  var st=d.bot_status||'---',up=/ACTIVE|ONLINE/i.test(st);
+  var se=amEl('amSt');se.textContent=st;se.className='am-chip '+(up?'ok':'bad');
+  amEl('amClan').textContent='Guild '+((d.clan_id&&d.clan_id!=='N/A')?d.clan_id:'---');
+  var an=amEl('adminLiveName');if(an&&nm)an.textContent=nm;
+  if(!nm&&AM.tries<4){AM.tries++;setTimeout(function(){amIdent(false);},4000);}
+  if(manual)showNotification('Refreshed','success');
+ }).catch(function(){});
+}
+
+function openProfilePhotoModal(){
+ var m=document.getElementById('profilePhotoModal');
+ if(m){m.style.zIndex='100001';m.classList.add('active');}
+ fetch('/api/user/profile_photo').then(function(r){return r.json();}).then(function(d){
+  if(!d||d.status!=='success'||!Array.isArray(d.photos))return;
+  var g=document.getElementById('photoGrid');if(!g)return;
+  if(!d.photos.length){g.innerHTML='<div style="grid-column:1/-1;text-align:center;color:var(--muted);padding:24px;">photo ফোল্ডারে কোনো ছবি পাওয়া যায়নি।</div>';return;}
+  g.innerHTML=d.photos.map(function(p){
+   var sel=(p.name===d.current)?'#F5C842':'rgba(245,200,66,.15)';
+   return '<div class="photo-pick-item" data-name="'+escapeHtml(p.name)+'" style="cursor:pointer;border-radius:14px;padding:8px;background:rgba(0,0,0,.45);border:2px solid '+sel+';text-align:center;transition:all .2s;">'
+    +'<img src="'+escapeHtml(p.url)+'" style="width:100%;height:92px;object-fit:cover;border-radius:10px;display:block;margin-bottom:6px;pointer-events:none;"/>'
+    +'<div style="font-size:.68rem;color:var(--gold2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none;">'+escapeHtml(p.name)+'</div></div>';
+  }).join('');
+  g.onclick=function(e){
+   var item=e.target.closest?e.target.closest('.photo-pick-item'):null;
+   if(item)selectProfilePhoto(item.getAttribute('data-name'));
+  };
+ }).catch(function(){});
+}
+function closeProfilePhotoModal(){var m=document.getElementById('profilePhotoModal');if(m)m.classList.remove('active');}
+document.getElementById('profilePhotoModal')&&document.getElementById('profilePhotoModal').addEventListener('click',function(e){if(e.target===this)closeProfilePhotoModal();});
+function selectProfilePhoto(filename){
+ fetch('/api/user/profile_photo',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:filename})})
+  .then(function(r){return r.json();})
+  .then(function(d){
+   if(d.status==='success'){
+    var u=d.url+'?t='+Date.now();
+    var p=document.getElementById('userProfileImg');if(p)p.src=u;
+    var a=document.getElementById('amAvImg');if(a){a.style.display='block';a.src=u;}
+    var lt=document.getElementById('amAvLetter');if(lt)lt.style.display='none';
+    document.querySelectorAll('#photoGrid .photo-pick-item').forEach(function(el){
+     el.style.borderColor=(el.getAttribute('data-name')===filename)?'#F5C842':'rgba(245,200,66,.15)';
+    });
+    showNotification('Profile photo updated!','success');
+    closeProfilePhotoModal();
+   }else{showNotification(d.message||'Failed','error');}
+  }).catch(function(){showNotification('Network error','error');});
+}
+function amAfterCreds(){
+ AM.tries=0;
+ setTimeout(function(){amIdent(false);},3000);
+ setTimeout(function(){amIdent(false);if(typeof updateUI==='function')updateUI();},9000);
+ setTimeout(function(){amIdent(false);if(typeof updateUI==='function')updateUI();},20000);
+}
 
 function updateUI(){
   if(IS_BLOCKED) return;
@@ -6410,7 +7352,7 @@ def owner_stop_all_bots():
         for uid, m in list(monitors.items()):
             try:
                 m.watchdog_running = False
-                m.stop_process()
+                m.stop_process(manual=False)
             except: pass
     flash('🛑 All bots STOPPED globally!', 'success')
     return redirect(url_for('owner_dashboard'))
@@ -6421,8 +7363,8 @@ def owner_start_all_bots():
     if not session.get('is_admin'):
         return redirect(url_for('owner_login'))
     set_setting('global_bot_stop', '0')
-    success, fail = reset_all_bots()
-    flash(f'✅ Global stop OFF! Rebuilt + {success} bots started.', 'success')
+    run_rollout_in_background('start all', restore_running=True)
+    flash('✅ Global stop OFF! Rebuilding and starting all bots in the background.', 'success')
     return redirect(url_for('owner_dashboard'))
 
 
@@ -6456,7 +7398,7 @@ def owner_force_start_bot(user_id):
                 if user_id in monitors:
                     try:
                         monitors[user_id].watchdog_running = False
-                        monitors[user_id].stop_process()
+                        monitors[user_id].stop_process(manual=False)
                     except: pass
                     del monitors[user_id]
             m = ProcessMonitor(user_id, path)
@@ -6965,6 +7907,9 @@ def user_dashboard():
     else:
         creator_display = f'<span style="color:#7dd3fc;font-weight:700;"><i class="fas fa-user-tie"></i> AGENT {created_by_raw}</span>'
 
+    user_photo_url, user_photo_name = get_user_profile_photo(user_id)
+    available_photos = list_photo_files()
+
     return render_template_string(USER_PANEL_HTML,
                                   config_done=config_done, blocked=blocked,
                                   block_type=block_type, block_message=block_message,
@@ -6984,6 +7929,9 @@ def user_dashboard():
                                   app_download_link=get_app_link(),
                                   logo_url=get_logo_url(),
                                   cover_url=get_cover_url(),
+                                  user_photo_url=user_photo_url,
+                                  user_photo_name=user_photo_name,
+                                  available_photos=available_photos,
                                   just_logged_in=bool(session.pop('just_logged_in', False)),
                                   voice_name=session.pop('voice_name', session.get('username', 'User')))
 
@@ -7080,7 +8028,7 @@ def configure_bot():
             try:
                 monitors[user_id].watchdog_running = False
                 monitors[user_id].auto_restart_running = False
-                monitors[user_id].stop_process()
+                monitors[user_id].stop_process(manual=False)
             except Exception as e:
                 print(f"Old monitor stop error: {e}")
             try: del monitors[user_id]
@@ -7113,13 +8061,7 @@ def configure_bot():
         flash(f'⚠️ Bot start হয়েছে কিন্তু সাথে সাথে বন্ধ হয়ে গেছে (exit code: {exit_code})। Log দেখুন।', 'error')
         print(f"⚠️ Bot died immediately for user {user_id}, exit={exit_code}")
 
-    def bg_bio():
-        time.sleep(3)
-        try:
-            update_bot_bio(bot_uid, bot_pw, username)
-        except Exception as e:
-            print(f"[BIO] {e}")
-    threading.Thread(target=bg_bio, daemon=True).start()
+    threading.Thread(target=after_account_change, args=(user_id, bot_uid, bot_pw, bot_file_path), daemon=True).start()
 
     return redirect(url_for('user_dashboard'))
 
@@ -7208,13 +8150,7 @@ def user_recreate_bot():
     with monitors_lock:
         monitors[user_id] = m
     started = m.start_process()
-    def bg_bio():
-        time.sleep(3)
-        try:
-            update_bot_bio(bot_uid, bot_pw, username)
-        except Exception as e:
-            print(f"[BIO] recreate: {e}")
-    threading.Thread(target=bg_bio, daemon=True).start()
+    threading.Thread(target=after_account_change, args=(user_id, bot_uid, bot_pw, bot_file_path), daemon=True).start()
 
     if started:
         flash(f'Recreated! New UID={bot_uid} | Nick={acc.get("nickname")}', 'success')
@@ -7605,19 +8541,10 @@ def owner_upload_mahir():
     # Save new template
     file.save(MAHIR_SOURCE)
 
-    # ✅ Rebuild all bot files with new template + DB creds + delete expired
-    result = rebuild_all_bot_files(delete_expired=True)
-
-    # ✅ Start all eligible bots
-    success, fail, skipped = _start_all_eligible_bots()
-
-    flash(
-        f'✅ mahir.py updated! '
-        f'Bots rebuilt: {result["updated"]}, '
-        f'Expired deleted: {result["deleted_expired"]}, '
-        f'Started: {success}, Failed: {fail}, Skipped: {skipped}',
-        'success'
-    )
+    # Rebuild + restart every bot in the background so the request cannot time out halfway
+    run_rollout_in_background('mahir.py upload')
+    flash('✅ mahir.py updated! All bot files are being rebuilt and restarted in the background. '
+          'Bots come back one by one; the supervisor recovers any that fail.', 'success')
     return redirect(url_for('owner_dashboard'))
 
 
@@ -7645,7 +8572,7 @@ def _handle_db_upload(redirect_endpoint):
         for uid, m in list(monitors.items()):
             try:
                 m.watchdog_running = False
-                m.stop_process()
+                m.stop_process(manual=False)
             except: pass
         monitors.clear()
     try:
@@ -7688,8 +8615,8 @@ def owner_upload_users_db():
 def owner_reset_all_bots():
     if not session.get('is_admin'):
         return redirect(url_for('owner_login'))
-    success, fail = reset_all_bots()
-    flash(f'🔄 Reset complete: {success} bots started, {fail} failed. All bot files were rebuilt from mahir.py + DB creds, expired files deleted.', 'success')
+    run_rollout_in_background('reset all')
+    flash('🔄 Reset started in the background: bot files are rebuilt from mahir.py + DB creds, expired files deleted, eligible bots restarted.', 'success')
     return redirect(url_for('owner_dashboard'))
 
 
@@ -7850,7 +8777,7 @@ def api_owner_force_all_login():
                 try:
                     monitors[user_id].watchdog_running = False
                     monitors[user_id].auto_restart_running = False
-                    monitors[user_id].stop_process()
+                    monitors[user_id].stop_process(manual=False)
                 except:
                     pass
                 try:
@@ -8028,121 +8955,206 @@ def api_bot_creds():
 
 @app.route('/api/bot_creds', methods=['POST'])
 def api_update_bot_creds():
-    data = request.json
-    new_uid = data.get('uid'); new_pw = data.get('pw')
-    m = get_monitor(session.get('user_id'))
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({'status': 'error', 'message': 'Login required'}), 401
+    data = request.get_json(silent=True) or {}
+    new_uid = str(data.get('uid') or '').strip()
+    new_pw = str(data.get('pw') or '').strip()
+    if not re.fullmatch(r"[0-9A-Za-z_.@-]{1,128}", new_uid) or not re.fullmatch(r"[^\s'\"\\]{1,256}", new_pw):
+        return jsonify({'status': 'error', 'message': 'Invalid UID or password format'}), 400
+    m = get_monitor(user_id)
     if not m:
         return jsonify({'status': 'error', 'message': 'Not configured'}), 400
     try:
         with open(m.process_name, 'r', encoding='utf-8') as f:
             content = f.read()
+        old_match = re.search(r"Uid,\s*Pw\s*=\s*'([^']+)',\s*'([^']+)'", content)
+        old_uid = old_match.group(1) if old_match else None
         new_line = f"Uid, Pw = '{new_uid}', '{new_pw}'"
-        new_content = re.sub(r"Uid,\s*Pw\s*=\s*'[^']*',\s*'[^']*'", new_line, content)
+        new_content = re.sub(r"Uid,\s*Pw\s*=\s*'[^']*',\s*'[^']*'", lambda _m: new_line, content)
         with open(m.process_name, 'w', encoding='utf-8') as f:
             f.write(new_content)
         conn = get_db_connection()
         c = conn.cursor()
-        c.execute('UPDATE users SET bot_uid=?, bot_pw=? WHERE id=?', (new_uid, new_pw, session['user_id']))
+        c.execute('UPDATE users SET bot_uid=?, bot_pw=? WHERE id=?', (new_uid, new_pw, user_id))
         conn.commit(); conn.close()
+        if old_uid != new_uid:
+            m.reset_live_info()
+        if old_uid:
+            ff_forget(old_uid)
+        ff_forget(new_uid)
         m.restart_logic()
-        def bg_bio():
-            time.sleep(2)
-            try:
-                update_bot_bio(new_uid, new_pw)
-            except Exception as e:
-                print(f"[BIO] Creds change bio error: {e}")
-        threading.Thread(target=bg_bio, daemon=True).start()
+        threading.Thread(target=after_account_change, args=(user_id, new_uid, new_pw, m.process_name, old_uid), daemon=True).start()
         return jsonify({'status': 'success'})
     except Exception as e:
         return jsonify({'status': 'error', 'message': str(e)}), 500
 
 
-ACCOUNT_API_BASE = "https://mahir-accunt-management.vercel.app"
+# ============================================================
+#  ACCOUNT MANAGEMENT API  (direct game-server calls, JWT from uid/pw)
+# ============================================================
+ACCT_MIN_GAP = {'add': 1.5, 'remove': 1.0, 'friend_list': 2.0, 'guild_join': 3.0,
+                'guild_leave': 3.0, 'equip_emote': 3.0}
+_ACCT_RATE = {}
+_ACCT_RATE_LOCK = threading.Lock()
+_IDENT_TRY = {}
 
-# action -> (endpoint path, required extra param name or None)
-ACCOUNT_ACTIONS = {
-    'add':         ('/add',         'friend_uid'),
-    'remove':      ('/remove',      'friend_uid'),
-    'guild_join':  ('/guild_join',  'guild_id'),
-    'guild_leave': ('/guild_leave', None),
-}
 
-
-def _get_bot_creds():
-    m = get_monitor(session.get('user_id'))
+def _bot_context():
+    user_id = session.get('user_id')
+    if not user_id:
+        return None, ('Login required', 401)
+    m = get_monitor(user_id)
     if not m:
-        return None, None, ('Not configured', 400)
+        return None, ('Bot is not configured yet', 400)
     try:
         with open(m.process_name, 'r', encoding='utf-8') as f:
             content = f.read()
     except Exception:
-        return None, None, ('Read error', 500)
-    match = re.search(r"Uid,\s*Pw\s*=\s*'([^']+)',\s*'([^']+)'", content)
-    if not match:
-        return None, None, ('Creds not found', 400)
-    return match.group(1), match.group(2), None
+        return None, ('Bot file could not be read', 500)
+    mt = re.search(r"Uid,\s*Pw\s*=\s*'([^']+)',\s*'([^']+)'", content)
+    if not mt:
+        return None, ('Credentials not found in bot file', 400)
+    return {'user_id': user_id, 'uid': mt.group(1), 'pw': mt.group(2),
+            'bot_file': m.process_name, 'monitor': m}, None
 
 
-def _call_account_api(path, params):
-    r = requests.get(ACCOUNT_API_BASE + path, params=params, timeout=25)
+def _run_account_action(ctx, action, params):
+    m = ctx['monitor']
+    with m.lock:
+        clan = m.bot_clan_id
+    res = ff_action(ctx['uid'], ctx['pw'], ctx['bot_file'], action, params,
+                    known_clan_id=clan if str(clan).isdigit() else None)
     try:
-        body = r.json()
-    except ValueError:
-        body = r.text
-    return r.status_code, body
+        ff_sync_identity(ctx['user_id'], ctx['uid'], ctx['pw'], ctx['bot_file'], force=False)
+    except Exception:
+        pass
+    return res
 
 
 @app.route('/api/account_action', methods=['POST'])
 def api_account_action():
-    if not session.get('user_id'):
-        return jsonify({'status': 'error', 'message': 'Login required'}), 401
-    data = request.get_json(silent=True) or {}
-    action = data.get('action')
-    if action not in ACCOUNT_ACTIONS:
-        return jsonify({'status': 'error', 'message': 'Invalid action'}), 400
-    bot_uid, bot_pw, err = _get_bot_creds()
+    ctx, err = _bot_context()
     if err:
         return jsonify({'status': 'error', 'message': err[0]}), err[1]
-    path, extra = ACCOUNT_ACTIONS[action]
-    params = {'uid': bot_uid, 'password': bot_pw}
-    if extra:
-        val = str(data.get(extra) or '').strip()
-        if not val or not re.fullmatch(r'[0-9A-Za-z_-]{1,40}', val):
-            return jsonify({'status': 'error', 'message': 'Missing or invalid ' + extra}), 400
-        params[extra] = val
+    data = request.get_json(silent=True) or {}
+    action = str(data.get('action') or '')
+    if action == 'bio':
+        return jsonify({'status': 'error', 'action': 'bio', 'message': 'Bio change is locked (auto-managed)'}), 403
+    if action not in ACCT_MIN_GAP:
+        return jsonify({'status': 'error', 'message': 'Invalid action'}), 400
+    now = time.time()
+    with _ACCT_RATE_LOCK:
+        key = (ctx['user_id'], action)
+        if now - _ACCT_RATE.get(key, 0) < ACCT_MIN_GAP[action]:
+            return jsonify({'status': 'error', 'action': action, 'message': 'Please wait a moment before repeating this action'}), 429
+        _ACCT_RATE[key] = now
+    params = {'friend_uid': data.get('friend_uid') or data.get('uid'),
+              'guild_id': data.get('guild_id'), 'bio': data.get('bio')}
     try:
-        code, body = _call_account_api(path, params)
+        res = _run_account_action(ctx, action, params)
+    except FFError as e:
+        return jsonify({'status': 'error', 'action': action, 'message': str(e)}), 400
     except Exception as e:
-        return jsonify({'status': 'error', 'message': str(e)}), 502
-    return jsonify({'status': 'success' if code < 400 else 'error', 'http': code, 'data': body})
+        print(f"[ACCT] {action} error: {e}")
+        return jsonify({'status': 'error', 'action': action, 'message': 'Unexpected error, try again'}), 500
+    return jsonify({'status': 'success' if res['ok'] else 'error', 'action': action,
+                    'message': res['message'], 'data': res})
+
+
+@app.route('/api/account_overview')
+def api_account_overview():
+    ctx, err = _bot_context()
+    if err:
+        return jsonify({'status': 'error', 'message': err[0]}), err[1]
+    m = ctx['monitor']
+    with m.lock:
+        out = {'status': 'success', 'name': m.bot_name, 'uid': m.bot_uid, 'region': m.bot_region,
+               'bot_status': m.bot_status, 'clan_id': m.bot_clan_id}
+    sess = _FF_SESSIONS.get(str(ctx['uid']))
+    out['jwt_ready'] = bool(sess)
+    if sess:
+        out['jwt_source'] = sess.get('source')
+    refresh = request.args.get('refresh') == '1'
+    if refresh:
+        try:
+            ff_sync_identity(ctx['user_id'], ctx['uid'], ctx['pw'], ctx['bot_file'], force=True)
+            with m.lock:
+                out.update({'name': m.bot_name, 'uid': m.bot_uid, 'region': m.bot_region,
+                            'bot_status': m.bot_status, 'clan_id': m.bot_clan_id})
+            sess = _FF_SESSIONS.get(str(ctx['uid']))
+            out['jwt_ready'] = bool(sess)
+            if sess:
+                out['jwt_source'] = sess.get('source')
+        except Exception as e:
+            out['sync_error'] = str(e)
+    elif not sess or out['name'] in ('N/A', '', None):
+        last = _IDENT_TRY.get(ctx['user_id'], 0)
+        if time.time() - last > 45:
+            _IDENT_TRY[ctx['user_id']] = time.time()
+            threading.Thread(target=lambda: _safe_identity_sync(ctx), daemon=True).start()
+            out['syncing'] = True
+    return jsonify(out)
+
+
+@app.route('/api/user/profile_photo', methods=['GET', 'POST'])
+def api_user_profile_photo():
+    uid = session.get('user_id')
+    if uid is None or uid < 0:
+        return jsonify({'status': 'error', 'message': 'Login required'}), 401
+    if request.method == 'GET':
+        url, current = get_user_profile_photo(uid)
+        return jsonify({'status': 'success', 'url': url, 'current': current, 'photos': list_photo_files()})
+    data = request.get_json(silent=True) or {}
+    raw_name = str(data.get('filename') or '').strip()
+    if raw_name == '':
+        conn = get_db_connection()
+        conn.execute('UPDATE users SET profile_photo=NULL WHERE id=?', (uid,))
+        conn.commit()
+        conn.close()
+        return jsonify({'status': 'success', 'filename': '', 'url': get_logo_url()})
+    filename = os.path.basename(raw_name)
+    if not filename or '..' in raw_name or '/' in raw_name or '\\' in raw_name:
+        return jsonify({'status': 'error', 'message': 'Invalid filename'}), 400
+    if not filename.lower().endswith(('.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg')):
+        return jsonify({'status': 'error', 'message': 'Unsupported image format'}), 400
+    if not os.path.isfile(os.path.join(PHOTO_DIR, filename)):
+        return jsonify({'status': 'error', 'message': 'Photo not found'}), 404
+    conn = get_db_connection()
+    conn.execute('UPDATE users SET profile_photo=? WHERE id=?', (filename, uid))
+    conn.commit()
+    conn.close()
+    return jsonify({'status': 'success', 'filename': filename, 'url': f'/photo/{filename}'})
+
+
+def _safe_identity_sync(ctx):
+    try:
+        ff_sync_identity(ctx['user_id'], ctx['uid'], ctx['pw'], ctx['bot_file'], force=False)
+    except Exception as e:
+        print(f"[FF] identity sync error: {e}")
 
 
 @app.route('/api/friend', methods=['POST'])
 def api_friend():
-    """Legacy endpoint, now routed to the new account management API."""
-    data = request.get_json(silent=True) or {}
-    action = data.get('action')
-    bot_uid, bot_pw, err = _get_bot_creds()
+    """Legacy endpoint kept for old clients; now goes straight to the game server."""
+    ctx, err = _bot_context()
     if err:
         return jsonify({'status': 'error', 'message': err[0]}), err[1]
-    params = {'uid': bot_uid, 'password': bot_pw}
-    if action == 'list':
-        path = '/friend_list'
-    elif action in ('add', 'remove'):
-        target_uid = str(data.get('uid') or '').strip()
-        if not target_uid:
-            return jsonify({'status': 'error', 'message': 'Missing UID'}), 400
-        params['friend_uid'] = target_uid
-        path = '/' + action
-    else:
+    data = request.get_json(silent=True) or {}
+    action = {'list': 'friend_list'}.get(data.get('action'), data.get('action'))
+    if action not in ('friend_list', 'add', 'remove'):
         return jsonify({'status': 'error', 'message': 'Invalid action'}), 400
     try:
-        code, body = _call_account_api(path, params)
-    except Exception as e:
+        res = _run_account_action(ctx, action, {'friend_uid': data.get('uid')})
+    except FFError as e:
         return jsonify({'status': 'error', 'message': str(e)})
-    if isinstance(body, dict):
-        return jsonify(body)
-    return jsonify({'status': 'success' if code < 400 else 'error', 'message': str(body)})
+    out = {'status': 'success' if res['ok'] else 'error', 'message': res['message']}
+    if action == 'friend_list':
+        out['friends'] = res.get('friends', [])
+        out['total_friends'] = res.get('total', 0)
+    return jsonify(out)
+
 
 
 # ============================================================
@@ -8388,15 +9400,240 @@ def api_detect_missing():
 
 
 # ============================================================
+#  BOT SUPERVISOR  (auto-recover crashed bots, survive restarts)
+#  - runs even when the panel is started by gunicorn / flask run
+#  - exponential back-off, staggered launches, orphan cleanup
+#  - one supervisor per machine (file lock), safe with many workers
+# ============================================================
+SUPERVISOR_INTERVAL = 15          # seconds between health passes
+SUPERVISOR_STAGGER = 2.0          # seconds between two launches (avoids login rate-limit storms)
+BOT_START_STAGGER = 1.5           # same, for bulk "start all"
+BOT_BACKOFF = [10, 30, 60, 120, 300]
+BOT_STABLE_AFTER = 600            # alive this long -> crash counter resets
+BOT_MAX_FAST_FAILS = 8            # then pause retries for BOT_COOLDOWN
+BOT_COOLDOWN = 1800
+
+REBUILD_LOCK = threading.RLock()
+_sup_state = {}
+_sup_started = False
+_sup_start_lock = threading.Lock()
+_SUP_LOCK_FH = None
+
+
+def _acquire_supervisor_lock():
+    global _SUP_LOCK_FH
+    try:
+        import fcntl
+    except ImportError:
+        return True
+    try:
+        fh = open(os.path.join(os.path.abspath(USER_BOTS_DIR), ".bot_supervisor.lock"), "a+")
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _SUP_LOCK_FH = fh
+        return True
+    except OSError:
+        return False
+    except Exception:
+        return True
+
+
+def _kill_orphan_bots():
+    """Bots are spawned in their own session, so they outlive a panel restart. Kill leftovers so
+    the new panel instance never runs a second copy of the same account (duplicate login = kicked)."""
+    killed = 0
+    try:
+        conn = get_db_connection()
+        c = conn.cursor()
+        c.execute("SELECT id, bot_pid, bot_file FROM users WHERE bot_pid IS NOT NULL")
+        rows = c.fetchall()
+        conn.close()
+    except Exception:
+        return 0
+    for user_id, pid, bot_file in rows:
+        try:
+            pid = int(pid)
+            if pid > 1 and pid != os.getpid() and bot_file:
+                p = psutil.Process(pid)
+                cmd = " ".join(p.cmdline())
+                if os.path.basename(bot_file) in cmd and "python" in cmd.lower():
+                    try:
+                        pgid = os.getpgid(pid)
+                        if pgid != os.getpgid(0):
+                            os.killpg(pgid, signal.SIGTERM)
+                        else:
+                            p.terminate()
+                    except Exception:
+                        p.terminate()
+                    try:
+                        p.wait(timeout=4)
+                    except Exception:
+                        try:
+                            p.kill()
+                        except Exception:
+                            pass
+                    killed += 1
+        except Exception:
+            pass
+        try:
+            conn = get_db_connection()
+            conn.execute("UPDATE users SET bot_pid=NULL WHERE id=?", (user_id,))
+            conn.commit()
+            conn.close()
+        except Exception:
+            pass
+    if killed:
+        print(f"[SUPERVISOR] cleaned {killed} orphan bot process(es) from the previous panel run")
+    return killed
+
+
+def _bot_should_run(user_id):
+    sub = check_subscription_status(user_id)
+    if sub["status"] == "expired":
+        try:
+            expire_user_bot(user_id)
+        except Exception:
+            pass
+        return False
+    try:
+        conn = get_db_connection()
+        c = conn.cursor()
+        c.execute("SELECT desired_bot_state, bot_disabled_by_admin, bot_force_active FROM users WHERE id=?", (user_id,))
+        row = c.fetchone()
+        conn.close()
+    except Exception:
+        return False
+    if not row:
+        return False
+    if (row[0] or "running") != "running" or row[1]:
+        return False
+    if get_global_stop() and not row[2]:
+        return False
+    return True
+
+
+def supervisor_pass():
+    if not REBUILD_LOCK.acquire(blocking=False):
+        return 0                                    # a rebuild / rollout is running, do not interfere
+    started = 0
+    try:
+        conn = get_db_connection()
+        c = conn.cursor()
+        c.execute("""SELECT id, bot_file FROM users
+                     WHERE bot_file IS NOT NULL AND bot_file != '' AND bot_uid IS NOT NULL AND bot_uid != ''
+                       AND is_admin=0 AND is_agent=0""")
+        rows = c.fetchall()
+        conn.close()
+        now = time.time()
+        for user_id, bot_file in rows:
+            with monitors_lock:
+                m = monitors.get(user_id)
+            alive = bool(m and m.process and m.process.poll() is None)
+            st = _sup_state.setdefault(user_id, {"fails": 0, "next": 0.0, "alive_since": None})
+            if alive:
+                if st["alive_since"] is None:
+                    st["alive_since"] = now
+                elif st["fails"] and now - st["alive_since"] > BOT_STABLE_AFTER:
+                    st["fails"] = 0
+                continue
+            if m is not None and (m.is_running or m.process is not None):
+                m.mark_crashed()
+            st["alive_since"] = None
+            if now < st["next"]:
+                continue
+            path = bot_file if os.path.dirname(bot_file) else os.path.join(USER_BOTS_DIR, bot_file)
+            if not os.path.exists(path):
+                continue
+            if not _bot_should_run(user_id):
+                continue
+            if m is None:
+                m = ProcessMonitor(user_id, path)
+                with monitors_lock:
+                    monitors[user_id] = m
+            m.last_restart_reason = "AUTO_RECOVER"
+            ok = False
+            try:
+                ok = m.start_process()
+            except Exception as e:
+                print(f"[SUPERVISOR] start error user={user_id}: {e}")
+            st["fails"] += 1
+            if st["fails"] >= BOT_MAX_FAST_FAILS:
+                st["next"] = now + BOT_COOLDOWN
+                print(f"[SUPERVISOR] user={user_id} failed {st['fails']}x in a row, pausing retries for {BOT_COOLDOWN // 60} min")
+            else:
+                st["next"] = now + BOT_BACKOFF[min(st["fails"] - 1, len(BOT_BACKOFF) - 1)]
+            if ok:
+                started += 1
+                print(f"[SUPERVISOR] (re)started bot user={user_id} attempt={st['fails']}")
+            time.sleep(SUPERVISOR_STAGGER)
+    except Exception as e:
+        print(f"[SUPERVISOR] pass error: {e}")
+    finally:
+        REBUILD_LOCK.release()
+    return started
+
+
+def _supervisor_loop():
+    time.sleep(3)
+    try:
+        _kill_orphan_bots()
+    except Exception as e:
+        print(f"[SUPERVISOR] orphan cleanup error: {e}")
+    print("[SUPERVISOR] started")
+    while True:
+        try:
+            supervisor_pass()
+        except Exception as e:
+            print(f"[SUPERVISOR] loop error: {e}")
+        time.sleep(SUPERVISOR_INTERVAL)
+
+
+def ensure_background_services():
+    """Idempotent. Called at import time so it also works under gunicorn / flask run, not only __main__."""
+    global _sup_started
+    with _sup_start_lock:
+        if _sup_started:
+            return
+        _sup_started = True
+    if not _acquire_supervisor_lock():
+        print("[SUPERVISOR] another process already supervises the bots")
+        return
+    threading.Thread(target=_supervisor_loop, daemon=True, name="bot-supervisor").start()
+    threading.Thread(target=cleanup_trial_keys, daemon=True, name="trial-cleanup").start()
+
+
+def run_rollout_in_background(label, restore_running=False):
+    """Rebuild every bot file + start eligible bots without blocking (or dying with) the HTTP request."""
+    def job():
+        with REBUILD_LOCK:
+            try:
+                if restore_running:
+                    conn = get_db_connection()
+                    conn.execute("""UPDATE users SET desired_bot_state='running'
+                                    WHERE is_admin=0 AND is_agent=0 AND bot_disabled_by_admin=0
+                                      AND bot_status != 'expired'""")
+                    conn.commit()
+                    conn.close()
+                result = rebuild_all_bot_files(delete_expired=True)
+                success, fail, skipped = _start_all_eligible_bots()
+                with _sup_start_lock:
+                    _sup_state.clear()
+                set_setting("last_rollout", f"{label}: rebuilt={result['updated']} expired_deleted={result['deleted_expired']} "
+                                            f"started={success} failed={fail} skipped={skipped} at {datetime.now().isoformat(timespec='seconds')}")
+                print(f"[ROLLOUT] {label} done: rebuilt={result['updated']} started={success} failed={fail} skipped={skipped}")
+            except Exception as e:
+                print(f"[ROLLOUT] {label} error: {e}")
+    threading.Thread(target=job, daemon=True, name="rollout").start()
+
+
+ensure_background_services()
+
+# ============================================================
 #  MAIN
 # ============================================================
 if __name__ == '__main__':
     if not os.path.exists(MAHIR_SOURCE):
         with open(MAHIR_SOURCE, 'w') as f:
             f.write("# Mahir Bot\nUid, Pw = 'default', 'default'\nADMIN_UIDS = []\n")
-
-    threading.Thread(target=startup_launch_all_bots, daemon=True).start()
-    threading.Thread(target=cleanup_trial_keys, daemon=True).start()
 
     print("""
     ╔══════════════════════════════════════════════════════════╗
