@@ -2349,12 +2349,12 @@ def _can_user_bot_auto_run(user_id):
         return True, 'ok'
 
 
-def startup_launch_all_bots(stagger_delay=2.5):
-    """সার্ভার চালু বা ক্র্যাশ রিকভারির পর সব valid বট ধীরে ধীরে নিজে থেকেই চালু করবে"""
+def startup_launch_all_bots(stagger_delay=1.0):
+    """সার্ভার চালু বা ক্র্যাশ রিকভারির পর সব valid বট নিজে থেকেই চালু করবে"""
     global _STARTUP_RUNNING
     _STARTUP_RUNNING = True
     try:
-        print("\n🚀 Startup: Launching all eligible bots gradually...")
+        print("\n🚀 Startup: Auto-launching all eligible bots...")
         conn = get_db_connection()
         c = conn.cursor()
         c.execute('''SELECT id, bot_file FROM users 
@@ -2366,6 +2366,8 @@ def startup_launch_all_bots(stagger_delay=2.5):
         conn.close()
         count = 0
         for user_id, bot_file in rows:
+            if _REBUILD_RUNNING:
+                break
             can, reason = _can_user_bot_auto_run(user_id)
             if reason == 'expired':
                 expire_user_bot(user_id)
@@ -2391,7 +2393,7 @@ def startup_launch_all_bots(stagger_delay=2.5):
                 count += 1
                 print(f"  ✅ Bot launched ({count}): user_id={user_id} ({os.path.basename(path)})")
             _wait_for_safe_load(stagger_delay)
-        print(f"🚀 Startup complete: {count} bots launched smoothly\n")
+        print(f"🚀 Startup complete: {count} bots launched\n")
         return count
     except Exception as e:
         print(f"Startup error: {e}")
@@ -2401,8 +2403,8 @@ def startup_launch_all_bots(stagger_delay=2.5):
 
 
 def global_supervisor_loop():
-    """প্রতি ২০ সেকেন্ডে চেক করে কোনো active ও non-expired বট বন্ধ থাকলে আবার চালু করে"""
-    time.sleep(25)
+    """প্রতি ১৫ সেকেন্ডে সব বট চেক করে — কোনো active ও non-expired বট বন্ধ থাকলে নিজ থেকেই অন করে দেবে"""
+    time.sleep(15)
     while True:
         try:
             conn = get_db_connection()
@@ -2418,6 +2420,9 @@ def global_supervisor_loop():
                 if _REBUILD_RUNNING or _STARTUP_RUNNING:
                     break
                 can, reason = _can_user_bot_auto_run(user_id)
+                if reason == 'expired':
+                    expire_user_bot(user_id)
+                    continue
                 if not can:
                     continue
 
@@ -2432,24 +2437,45 @@ def global_supervisor_loop():
                         m = ProcessMonitor(user_id, path)
                         with monitors_lock:
                             monitors[user_id] = m
-                        m.last_restart_reason = 'SUPERVISOR_RECOVER'
+                        m.last_restart_reason = 'SUPERVISOR_AUTO_ON'
                         if m.start_process():
-                            print(f"🛡️ Supervisor started missing bot: user={user_id}")
-                        _wait_for_safe_load(2.0)
+                            print(f"🛡️ Auto-Check: Turned ON missing bot for user={user_id}")
+                        _wait_for_safe_load(1.0)
+                elif not m.is_alive() and not m.watchdog_running:
+                    if not os.path.exists(m.process_name):
+                        _recreate_bot_file_for_user(user_id)
+                    if os.path.exists(m.process_name):
+                        m.watchdog_running = True
+                        m.watchdog_thread = threading.Thread(target=m._expiry_watchdog, daemon=True)
+                        m.watchdog_thread.start()
+                        m.last_restart_reason = 'SUPERVISOR_HEAL'
+                        if m.start_process():
+                            print(f"🛡️ Auto-Check: Restarted dead bot for user={user_id}")
+                        _wait_for_safe_load(1.0)
         except Exception as e:
             print(f"[SUPERVISOR] error: {e}")
-        time.sleep(20)
+        time.sleep(15)
 
 
-def rebuild_all_bot_files(delete_expired=True, stagger_delay=2.5, start_after=False):
+def rebuild_all_bot_files(delete_expired=True):
     """
-    একসাথে সব বন্ধ/স্টার্ট না করে প্রতিটি ইউজারের বট একটি-একটি করে আপডেট ও চালু করে,
-    যাতে সার্ভার লোড না নিতে পেরে ক্র্যাশ না করে।
+    আগের মতোই সবগুলো বট ফাইল একসাথে সাথে সাথেই আপডেট করবে।
     """
     global _REBUILD_RUNNING
     with _REBUILD_LOCK:
         _REBUILD_RUNNING = True
         try:
+            # পুরোনো সব চলমান মনিটর বন্ধ করা
+            with monitors_lock:
+                for uid_k, m in list(monitors.items()):
+                    try:
+                        m.watchdog_running = False
+                        m.auto_restart_running = False
+                        m.stop_process(manual=False)
+                    except Exception as e:
+                        print(f"Monitor stop error {uid_k}: {e}")
+                monitors.clear()
+
             if not os.path.exists(MAHIR_SOURCE):
                 with open(MAHIR_SOURCE, 'w') as f:
                     f.write("# Mahir Bot\nUid, Pw = 'default', 'default'\nADMIN_UIDS = []\n")
@@ -2468,29 +2494,14 @@ def rebuild_all_bot_files(delete_expired=True, stagger_delay=2.5, start_after=Fa
             updated = 0
             deleted_expired = 0
             failed = 0
-            started = 0
-            skipped = 0
 
             for user_id, username, admin_uid, bot_uid, bot_pw, bot_file in users:
                 try:
                     sub = check_subscription_status(user_id)
-                    is_expired = (sub['status'] == 'expired')
-
-                    if is_expired and delete_expired:
+                    if sub['status'] == 'expired' and delete_expired:
                         expire_user_bot(user_id)
                         deleted_expired += 1
                         continue
-
-                    # শুধু এই একটি বট থামিয়ে ফাইল আপডেট করা (সব একসাথে নয়)
-                    with monitors_lock:
-                        old_m = monitors.pop(user_id, None)
-                    if old_m:
-                        try:
-                            old_m.watchdog_running = False
-                            old_m.auto_restart_running = False
-                            old_m.stop_process(manual=False)
-                        except Exception as e:
-                            print(f"Stop error {user_id}: {e}")
 
                     bot_filename = os.path.basename(bot_file) if bot_file else f"{sanitize_filename(username)}_mahir.py"
                     bot_path = os.path.join(USER_BOTS_DIR, bot_filename)
@@ -2510,102 +2521,87 @@ def rebuild_all_bot_files(delete_expired=True, stagger_delay=2.5, start_after=Fa
                     conn4.close()
                     updated += 1
                     print(f"✅ Rebuilt: {bot_filename} (user={username})")
-
-                    if start_after:
-                        can, _ = _can_user_bot_auto_run(user_id)
-                        if can:
-                            m = ProcessMonitor(user_id, bot_path)
-                            with monitors_lock:
-                                monitors[user_id] = m
-                            m.last_restart_reason = 'REBUILD_RESTART'
-                            if m.start_process():
-                                started += 1
-                            else:
-                                failed += 1
-                            _wait_for_safe_load(stagger_delay)
-                        else:
-                            skipped += 1
                 except Exception as e:
                     print(f"Rebuild error user {user_id}: {e}")
                     failed += 1
 
-            print(f"🔁 Gradual rebuild done: updated={updated}, started={started}, expired_deleted={deleted_expired}, failed={failed}, skipped={skipped}")
+            print(f"🔁 All files rebuilt together: updated={updated}, expired_deleted={deleted_expired}, failed={failed}, total={len(users)}")
             return {
                 'updated': updated,
                 'deleted_expired': deleted_expired,
                 'failed': failed,
-                'started': started,
-                'skipped': skipped,
                 'total': len(users)
             }
         finally:
             _REBUILD_RUNNING = False
 
 
-def start_background_rebuild(reason="REBUILD", delete_expired=True, stagger_delay=2.5):
-    if _REBUILD_RUNNING:
-        return False
-    def _worker():
-        print(f"🔄 Background rebuild started ({reason})...")
-        rebuild_all_bot_files(delete_expired=delete_expired, stagger_delay=stagger_delay, start_after=True)
-    threading.Thread(target=_worker, daemon=True).start()
-    return True
+def _start_all_eligible_bots(stagger_delay=1.0):
+    global _STARTUP_RUNNING
+    _STARTUP_RUNNING = True
+    try:
+        conn = get_db_connection()
+        c = conn.cursor()
+        c.execute('''SELECT id, bot_file FROM users 
+                     WHERE bot_uid IS NOT NULL AND bot_uid != ''
+                       AND bot_pw  IS NOT NULL AND bot_pw  != ''
+                       AND is_admin=0 AND is_agent=0
+                     ORDER BY id ASC''')
+        users = c.fetchall()
+        conn.close()
 
+        success = 0
+        fail = 0
+        skipped = 0
 
-def _start_all_eligible_bots(stagger_delay=2.5):
-    conn = get_db_connection()
-    c = conn.cursor()
-    c.execute('''SELECT id, bot_file FROM users 
-                 WHERE bot_uid IS NOT NULL AND bot_uid != ''
-                   AND bot_pw  IS NOT NULL AND bot_pw  != ''
-                   AND is_admin=0 AND is_agent=0
-                 ORDER BY id ASC''')
-    users = c.fetchall()
-    conn.close()
-
-    success = 0
-    fail = 0
-    skipped = 0
-
-    for user_id, bot_file in users:
-        can, reason = _can_user_bot_auto_run(user_id)
-        if not can:
-            skipped += 1
-            continue
-
-        path = os.path.join(USER_BOTS_DIR, os.path.basename(bot_file)) if bot_file else None
-        if not path or not os.path.exists(path):
-            path = _recreate_bot_file_for_user(user_id)
-        if not path or not os.path.exists(path):
-            fail += 1
-            continue
-
-        with monitors_lock:
-            if user_id in monitors and monitors[user_id].is_alive():
-                success += 1
+        for user_id, bot_file in users:
+            if _REBUILD_RUNNING:
+                break
+            can, reason = _can_user_bot_auto_run(user_id)
+            if not can:
+                skipped += 1
                 continue
 
-        try:
-            m = ProcessMonitor(user_id, path)
-            with monitors_lock:
-                monitors[user_id] = m
-            m.last_restart_reason = 'REBUILD_RESTART'
-            if m.start_process():
-                success += 1
-                _wait_for_safe_load(stagger_delay)
-            else:
+            path = os.path.join(USER_BOTS_DIR, os.path.basename(bot_file)) if bot_file else None
+            if not path or not os.path.exists(path):
+                path = _recreate_bot_file_for_user(user_id)
+            if not path or not os.path.exists(path):
                 fail += 1
-        except Exception as e:
-            print(f"Start error user {user_id}: {e}")
-            fail += 1
+                continue
 
-    print(f"🚀 Start summary: success={success}, failed={fail}, skipped={skipped}")
-    return success, fail, skipped
+            with monitors_lock:
+                if user_id in monitors and monitors[user_id].is_alive():
+                    success += 1
+                    continue
+
+            try:
+                m = ProcessMonitor(user_id, path)
+                with monitors_lock:
+                    monitors[user_id] = m
+                m.last_restart_reason = 'AUTO_START'
+                if m.start_process():
+                    success += 1
+                    _wait_for_safe_load(stagger_delay)
+                else:
+                    fail += 1
+            except Exception as e:
+                print(f"Start error user {user_id}: {e}")
+                fail += 1
+
+        print(f"🚀 Auto-Start summary: success={success}, failed={fail}, skipped={skipped}")
+        return success, fail, skipped
+    finally:
+        _STARTUP_RUNNING = False
+
+
+def start_bots_background(stagger_delay=1.0):
+    threading.Thread(target=_start_all_eligible_bots, args=(stagger_delay,), daemon=True).start()
 
 
 def reset_all_bots():
-    res = rebuild_all_bot_files(delete_expired=True, stagger_delay=2.5, start_after=True)
-    return res['started'], res['failed']
+    rebuild_all_bot_files(delete_expired=True)
+    start_bots_background(stagger_delay=1.0)
+    return 1, 0
 
 
 # ============================================================
@@ -7471,11 +7467,9 @@ def owner_start_all_bots():
     if not session.get('is_admin'):
         return redirect(url_for('owner_login'))
     set_setting('global_bot_stop', '0')
-    started_bg = start_background_rebuild(reason="RESUME_ALL", stagger_delay=2.5)
-    if started_bg:
-        flash('✅ Global stop OFF! সবগুলো বট ধীরে ধীরে রিবিল্ড হয়ে চালু হচ্ছে...', 'success')
-    else:
-        flash('⏳ আরেকটি আপডেট প্রসেস ইতিমধ্যেই ব্যাকগ্রাউন্ডে চলছে!', 'success')
+    res = rebuild_all_bot_files(delete_expired=True)
+    start_bots_background(stagger_delay=1.0)
+    flash(f'✅ Global stop OFF! {res["updated"]}টি ফাইল আপডেট হয়েছে — বটগুলো নিজ থেকেই চালু ও চেক হচ্ছে।', 'success')
     return redirect(url_for('owner_dashboard'))
 
 
@@ -8644,11 +8638,12 @@ def owner_upload_mahir():
         return redirect(url_for('owner_dashboard'))
 
     file.save(MAHIR_SOURCE)
-    started_bg = start_background_rebuild(reason="UPLOAD_MAHIR", stagger_delay=2.5)
-    if started_bg:
-        flash('✅ mahir.py আপডেট হয়েছে! সবগুলো বট ধীরে ধীরে আপডেট হয়ে অটো চালু হচ্ছে (সার্ভার ক্র্যাশ ছাড়াই)।', 'success')
-    else:
-        flash('✅ mahir.py সেভ হয়েছে! বর্তমান রিবিল্ড শেষ হলে আবার Reset All দিন।', 'success')
+    res = rebuild_all_bot_files(delete_expired=True)
+    start_bots_background(stagger_delay=1.0)
+    flash(
+        f'✅ mahir.py আপডেট! একসাথে {res["updated"]}টি ফাইল আপডেট ও {res["deleted_expired"]}টি expired ডিলিট হয়েছে — বটগুলো নিজ থেকেই চালু ও চেক হচ্ছে!',
+        'success'
+    )
     return redirect(url_for('owner_dashboard'))
 
 
@@ -8692,8 +8687,12 @@ def _handle_db_upload(redirect_endpoint):
         flash(f'❌ Replace error: {e}', 'error')
         return redirect(url_for(redirect_endpoint))
 
-    start_background_rebuild(reason="DB_UPLOAD", stagger_delay=2.5)
-    flash('✅ DB আপলোড হয়েছে! সব বট ব্যাকগ্রাউন্ডে ধীরে ধীরে আপডেট হয়ে চালু হচ্ছে।', 'success')
+    res = rebuild_all_bot_files(delete_expired=True)
+    start_bots_background(stagger_delay=1.0)
+    flash(
+        f'✅ DB আপলোড! একসাথে {res["updated"]}টি ফাইল আপডেট হয়েছে — বটগুলো নিজ থেকেই চালু ও চেক হচ্ছে!',
+        'success'
+    )
     return redirect(url_for(redirect_endpoint))
 
 
@@ -8708,10 +8707,12 @@ def owner_upload_users_db():
 def owner_reset_all_bots():
     if not session.get('is_admin'):
         return redirect(url_for('owner_login'))
-    if start_background_rebuild(reason="RESET_ALL", stagger_delay=2.5):
-        flash('🔄 ব্যাকগ্রাউন্ডে ধীরে ধীরে সব বট রিবিল্ড ও রিস্টার্ট শুরু হয়েছে!', 'success')
-    else:
-        flash('⏳ একটি রিবিল্ড/রিস্টার্ট প্রসেস ইতিমধ্যেই চলছে!', 'success')
+    res = rebuild_all_bot_files(delete_expired=True)
+    start_bots_background(stagger_delay=1.0)
+    flash(
+        f'🔄 একসাথে {res["updated"]}টি ফাইল রিবিল্ড হয়েছে (Expired ডিলিট: {res["deleted_expired"]}) — সব বট নিজ থেকেই চালু ও চেক হচ্ছে!',
+        'success'
+    )
     return redirect(url_for('owner_dashboard'))
 
 
