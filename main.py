@@ -153,10 +153,9 @@ monitors_lock = threading.Lock()
 
 
 def get_db_connection():
-    """Thread-safe SQLite connection with timeout + WAL for concurrency."""
+    """Thread-safe SQLite connection with timeout + busy_timeout for concurrency."""
     conn = sqlite3.connect(DB_FILE, timeout=30)
     try:
-        conn.execute('PRAGMA journal_mode=WAL')
         conn.execute('PRAGMA busy_timeout=30000')
         conn.execute('PRAGMA synchronous=NORMAL')
     except Exception:
@@ -170,6 +169,10 @@ def get_db_connection():
 # ============================================================
 def init_db():
     conn = get_db_connection()
+    try:
+        conn.execute('PRAGMA journal_mode=WAL')
+    except Exception:
+        pass
     c = conn.cursor()
     c.execute('''CREATE TABLE IF NOT EXISTS users (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -268,6 +271,7 @@ def migrate_db():
             c.execute('ALTER TABLE users ADD COLUMN personal_notice_enabled INTEGER DEFAULT 0')
         if 'desired_bot_state' not in cols:
             c.execute("ALTER TABLE users ADD COLUMN desired_bot_state TEXT DEFAULT 'running'")
+        c.execute("UPDATE users SET desired_bot_state='running' WHERE desired_bot_state IS NULL OR desired_bot_state=''")
 
         # custom_links: section + sort_order for reorder & group titles
         try:
@@ -685,15 +689,14 @@ def inject_credentials_into_bot_file(filepath, bot_uid, bot_pw, admin_uids_list)
     try:
         with open(filepath, 'r', encoding='utf-8') as f:
             content = f.read()
-        new_cred_line = f"Uid, Pw = '{bot_uid}', '{bot_pw}'"
         content = re.sub(r"Uid\s*,\s*Pw\s*=\s*'[^']*'\s*,\s*'[^']*'",
-                         lambda _m: new_cred_line, content)
+                         lambda _m: f"Uid, Pw = '{bot_uid}', '{bot_pw}'", content)
         admin_uids_str = build_admin_uids_list_string(admin_uids_list)
         if re.search(r"ADMIN_UIDS\s*=\s*\[[^\]]*\]", content):
-            content = re.sub(r"ADMIN_UIDS\s*=\s*\[[^\]]*\]", lambda _m: f"ADMIN_UIDS = {admin_uids_str}", content)
+            content = re.sub(r"ADMIN_UIDS\s*=\s*\[[^\]]*\]", f"ADMIN_UIDS = {admin_uids_str}", content)
         else:
             content = re.sub(r"(Uid\s*,\s*Pw\s*=\s*'[^']*'\s*,\s*'[^']*')",
-                             lambda _m: f"{_m.group(1)}\nADMIN_UIDS = {admin_uids_str}", content)
+                             f"\\1\nADMIN_UIDS = {admin_uids_str}", content)
         with open(filepath, 'w', encoding='utf-8') as f:
             f.write(content)
         return True, "OK"
@@ -845,7 +848,7 @@ def check_all_expired_bots():
         time.sleep(15)
 
 
-threading.Thread(target=check_all_expired_bots, daemon=True).start()
+# check_all_expired_bots is started via start_background_services() at the bottom
 
 
 # ============================================================
@@ -1096,12 +1099,14 @@ _FF_LOGIN_MODS = {}
 
 
 def _ff_login_module(bot_file=None):
-    base = os.path.abspath(USER_BOTS_DIR)
+    base_app = os.path.dirname(os.path.abspath(__file__)) or "."
+    base_bots = os.path.abspath(USER_BOTS_DIR)
     cands = []
     if bot_file:
         stem = os.path.splitext(os.path.basename(bot_file))[0]
         cands.append(os.path.join(os.path.dirname(os.path.abspath(bot_file)), stem + "_login.py"))
-    cands += [os.path.join(base, "phone.py"), os.path.join(base, "pc.py")]
+    for bdir in dict.fromkeys([base_app, base_bots]):
+        cands += [os.path.join(bdir, "phone.py"), os.path.join(bdir, "pc.py")]
     for path in cands:
         if not os.path.exists(path):
             continue
@@ -1110,8 +1115,9 @@ def _ff_login_module(bot_file=None):
             cached = _FF_LOGIN_MODS.get(path)
             if cached and cached[0] == mtime:
                 return cached[1]
-            if base not in sys.path:
-                sys.path.insert(0, base)
+            for bdir in dict.fromkeys([base_app, base_bots]):
+                if bdir not in sys.path:
+                    sys.path.insert(0, bdir)
             name = "ff_login_" + re.sub(r"\W", "_", os.path.basename(path)) + "_" + str(int(mtime))
             spec = _ff_ilu.spec_from_file_location(name, path)
             mod = _ff_ilu.module_from_spec(spec)
@@ -1249,9 +1255,9 @@ def _ff_parse_major_login(raw):
     }
 
 
-def _ff_is_direct_token(uid, pw=None):
-    u = str(uid or "").strip()
-    return (not u.isdigit()) or (len(u) >= 24)
+def _is_direct_open_token(uid):
+    u_val = str(uid or "").strip()
+    return bool(u_val) and ((not u_val.isdigit()) or (len(u_val) >= 24))
 
 
 def _ff_direct_login(uid, pw, bot_file):
@@ -1260,24 +1266,19 @@ def _ff_direct_login(uid, pw, bot_file):
     if mod is None:
         raise FFError("phone.py / pc.py not found next to main.py")
 
-    is_direct_tok = _ff_is_direct_token(uid, pw)
-    if is_direct_tok:
-        oid = str(uid).strip()
-        at = str(pw).strip()
+    u_val = str(uid).strip()
+    p_val = str(pw).strip()
+    is_direct_token = _is_direct_open_token(u_val)
+
+    if is_direct_token:
+        oid, at = u_val, p_val
         platform_candidates = ["4", "3", "8", "5", "11"]
     else:
-        oid, at, plat = _ff_oauth(uid, pw)
+        oid, at, plat = _ff_oauth(u_val, p_val)
         platform_candidates = [str(plat or "4")]
 
-    headers = {
-        "Accept": "*/*", "Authorization": "Bearer ", "Content-Type": "application/x-www-form-urlencoded",
-        "ReleaseVersion": info["ob"],
-        "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
-        "X-GA": "v1 1", "X-GA-SV": str(int(time.time())), "X-Unity-Version": "2018.4.12f1",
-    }
-
     setter = getattr(mod, "set_platform_override", None)
-    last_err = "MajorLogin failed"
+    last_err = None
 
     for cand_plat in platform_candidates:
         try:
@@ -1295,11 +1296,18 @@ def _ff_direct_login(uid, pw, bot_file):
             last_err = "login payload builder returned nothing"
             continue
 
+        headers = {
+            "Accept": "*/*", "Authorization": "Bearer ", "Content-Type": "application/x-www-form-urlencoded",
+            "ReleaseVersion": info["ob"],
+            "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+            "X-GA": "v1 1", "X-GA-SV": str(int(time.time())), "X-Unity-Version": "2018.4.12f1",
+        }
         try:
             r = requests.post(info["login_url"] + "/MajorLogin", data=payload, headers=headers,
                               timeout=15, verify=False)
         except Exception as e:
-            raise FFError(f"MajorLogin unreachable: {type(e).__name__}")
+            last_err = f"MajorLogin unreachable: {type(e).__name__}"
+            continue
 
         if r.status_code != 200:
             last_err = f"MajorLogin HTTP {r.status_code}"
@@ -1307,13 +1315,14 @@ def _ff_direct_login(uid, pw, bot_file):
 
         raw = r.content
         if len(raw) < 200:
-            last_err = "MajorLogin rejected (banned account / expired token / wrong platform)"
+            last_err = "MajorLogin rejected (banned account / bad token / stale game version)"
             continue
 
         parsed = _ff_parse_major_login(raw[64:] if len(raw) > 64 else raw)
-        return parsed["token"], parsed["region"], parsed["account_uid"], ("direct-token" if is_direct_tok else "direct")
+        mode_tag = "direct-token" if is_direct_token else "direct"
+        return parsed["token"], parsed["region"], parsed["account_uid"], mode_tag
 
-    raise FFError(last_err)
+    raise FFError(last_err or "MajorLogin failed for all platforms")
 
 
 def _ff_fallback_login(uid, pw):
@@ -1353,27 +1362,27 @@ def ff_session(uid, pw, bot_file=None, force=False):
     uid, pw = str(uid).strip(), str(pw).strip()
     if not uid or not pw:
         raise FFError("bot UID/password missing")
+    is_direct_token = _is_direct_open_token(uid)
     with _ff_lock_for(uid):
         s = _FF_SESSIONS.get(uid)
         if s and not force and s["pw"] == pw and s["expires"] - time.time() > FF_SESSION_MARGIN:
             return s
-        is_direct_tok = _ff_is_direct_token(uid, pw)
         try:
             token, region, acc_id, source = _ff_direct_login(uid, pw, bot_file)
         except FFError as direct_err:
-            if is_direct_tok:
-                raise FFError(f"Direct OpenID/Token login failed: {direct_err}")
+            if is_direct_token:
+                raise direct_err
             print(f"[FF] direct login failed for {uid}: {direct_err} -> trying fallback API")
             try:
                 token, region, acc_id, source = _ff_fallback_login(uid, pw)
             except FFError as fb_err:
                 raise FFError(f"{direct_err}; fallback: {fb_err}")
         pl = _ff_jwt_payload(token)
-        raw_acc_id = pl.get("account_id") or acc_id or (uid if str(uid).isdigit() else 0) or 0
+        fallback_uid = int(uid) if uid.isdigit() else 0
         s = {
             "uid": uid, "pw": pw, "jwt": token,
             "region": (pl.get("noti_region") or pl.get("lock_region") or region or "BD").upper(),
-            "account_id": int(raw_acc_id),
+            "account_id": int(pl.get("account_id") or acc_id or fallback_uid or 0),
             "nickname": str(pl.get("nickname") or "").strip(),
             "expires": float(pl.get("exp") or (time.time() + 6 * 3600)),
             "source": source, "created": time.time(),
@@ -1382,12 +1391,14 @@ def ff_session(uid, pw, bot_file=None, force=False):
         return s
 
 
-def _ff_post(sess, endpoint, body, ctype="application/x-www-form-urlencoded", ua=None):
+def _ff_post(sess, endpoint, body, ctype="application/x-www-form-urlencoded", ua=None, use_login_url=False):
     info = ff_version_info()
-    base = ff_client_url(sess["region"], info).rstrip("/")
+    base = (info["login_url"] if use_login_url else ff_client_url(sess["region"], info)).rstrip("/")
     headers = {
         "Authorization": f"Bearer {sess['jwt']}",
-        "X-Unity-Version": "2018.4.11f1", "X-GA": "v1 1", "ReleaseVersion": info["ob"],
+        "X-Unity-Version": "2018.4.12f1" if use_login_url else "2018.4.11f1",
+        "X-GA": "v1 1", "ReleaseVersion": info["ob"],
+        "X-GA-SV": str(int(time.time())),
         "Content-Type": ctype,
         "User-Agent": ua or "Dalvik/2.1.0 (Linux; Android 9)",
         "Connection": "Keep-Alive",
@@ -1465,6 +1476,38 @@ def ff_action(uid, pw, bot_file, action, params=None, known_clan_id=None):
                                     ua="UnityPlayer/2018.4.12f1")
         return _ff_result(status == 200, "Bio updated" if status == 200 else f"HTTP {status}", http=status)
 
+    if action == "name_change":
+        new_name = str(p.get("nickname") or "").strip()
+        if not new_name:
+            raise FFError("New nickname is empty")
+        if len(new_name) > 20:
+            raise FFError("Nickname is too long (max 20 characters)")
+        body = _ff_encrypt(_pb_build([(1, new_name), (2, 1)]))
+        sess, status, raw = ff_call(
+            uid, pw, bot_file, "MajorModifyNickname", body,
+            ua="UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+            use_login_url=True
+        )
+        if status == 200:
+            if raw[:2] == b"\x1f\x8b":
+                raw = _ff_gzip.decompress(raw)
+            decoded = _ff_deep_decode(raw) if raw else {}
+            raw_nick = decoded.get("1", new_name) if isinstance(decoded, dict) else new_name
+            updated_name = _ff_clean_name(raw_nick) if raw_nick else new_name
+            if not updated_name or updated_name == "Unknown Player":
+                updated_name = new_name
+            sess["nickname"] = updated_name
+            return _ff_result(True, f"Nickname changed to: {updated_name}", http=status, nickname=updated_name)
+        err_txt = ""
+        try:
+            if raw[:2] == b"\x1f\x8b":
+                raw = _ff_gzip.decompress(raw)
+            err_txt = "".join(ch for ch in raw.decode("utf-8", errors="ignore") if ch.isprintable()).strip()
+        except Exception:
+            pass
+        msg = f"HTTP {status}: {err_txt[:80]}" if err_txt else f"HTTP {status} (Name taken or no Rename Card)"
+        return _ff_result(False, msg, http=status)
+
     if action == "friend_list":
         sess, status, raw = ff_call(uid, pw, bot_file, "GetFriend",
                                     _ff_encrypt(bytes.fromhex("080110011001")),
@@ -1536,7 +1579,7 @@ def after_account_change(user_id, uid, pw, bot_file=None, old_uid=None, bio_text
             ff_forget(old_uid)
         ff_forget(uid)
         time.sleep(1)
-        ff_sync_identity(user_id, uid, pw, bot_file, force=True)
+        ff_sync_identity(user_id, uid, pw, bot_file, force=False)
     except Exception as e:
         print(f"[FF] identity sync failed for user {user_id}: {e}")
     try:
@@ -1611,15 +1654,10 @@ class ProcessMonitor:
 
         self.auto_restart_running = False
         self.auto_restart_thread = None
-        self._crash_streak = 0
-        self._last_start_attempt = 0.0
 
         self.watchdog_running = True
         self.watchdog_thread = threading.Thread(target=self._expiry_watchdog, daemon=True)
         self.watchdog_thread.start()
-
-    def is_alive(self):
-        return self.process is not None and self.process.poll() is None
 
     def _load_desired_state(self):
         try:
@@ -1675,61 +1713,58 @@ class ProcessMonitor:
     def _expiry_watchdog(self):
         while self.watchdog_running:
             try:
-                time.sleep(8)
+                time.sleep(4)
                 if not self.watchdog_running:
                     break
 
-                # ১. মেয়াদ শেষ হলে বন্ধ + ফাইল ডিলিট
+                # ১. মেয়াদ শেষ হলে বট বন্ধ ও ফাইল ডিলিট
                 sub = check_subscription_status(self.user_id)
                 if sub['status'] == 'expired':
                     print(f"\n⏰ WATCHDOG: User {self.user_id} EXPIRED → Killing process + deleting file")
                     self.watchdog_running = False
                     self.auto_restart_running = False
-                    self.stop_process(manual=False)
                     expire_user_bot(self.user_id)
                     break
 
-                # ২. অ্যাডমিন / গ্লোবাল স্টপ থাকলে থামাবে
-                can, reason = self.can_start()
-                if not can:
-                    if self.is_alive():
-                        print(f"⛔ WATCHDOG: Stopping user {self.user_id} ({reason})")
-                        self.stop_process(manual=False)
-                    with self.lock:
-                        self.is_running = False
-                        self.bot_status = "🔴 BLOCKED"
-                    continue
-
-                # ৩. ইউজার নিজে Stop না করে থাকলে (desired_state == 'running')
-                self.desired_state = self._load_desired_state()
+                # ২. ম্যানুয়ালি Stop না করলে এবং গ্লোবাল/অ্যাডমিন ব্লক না থাকলে বট চালু রাখবে
                 if self.desired_state != 'running':
                     continue
 
-                # ৪. বট জীবিত থাকলে: ৬০ সেকেন্ডের বেশি চললে crash streak রিসেট
-                if self.is_alive():
-                    if self.start_time and (datetime.now() - self.start_time).total_seconds() > 60:
-                        self._crash_streak = 0
+                can, _ = self.can_start()
+                if not can:
                     continue
 
-                # ৫. বট বন্ধ/ক্র্যাশ হয়ে গেছে কিন্তু মেয়াদ আছে -> ব্যাকঅফসহ অটো রিস্টার্ট
-                wait_sec = min(30, 3 * (2 ** min(self._crash_streak, 3)))
-                if time.time() - self._last_start_attempt < wait_sec:
-                    continue
+                # ৩. প্রসেস কোনো কারণে বন্ধ/ক্র্যাশ হয়ে গেলে অটো রিস্টার্ট
+                proc = self.process
+                if proc is None or proc.poll() is not None:
+                    uptime_sec = time.time() - (self._last_start_ts or 0.0)
+                    if uptime_sec > 60:
+                        self.consecutive_crashes = 0
+                    else:
+                        self.consecutive_crashes += 1
 
-                self._last_start_attempt = time.time()
-                self._crash_streak = min(self._crash_streak + 1, 5)
+                    if self._last_start_ts > 0:
+                        wait_s = min(30, 3 * (2 ** min(max(self.consecutive_crashes - 1, 0), 3)))
+                        print(f"🔄 AUTO-HEAL: User {self.user_id} bot stopped (crashes={self.consecutive_crashes}). Restarting in {wait_s}s...")
+                        for _ in range(wait_s):
+                            if not self.watchdog_running or self.desired_state != 'running':
+                                break
+                            time.sleep(1)
 
-                if not os.path.exists(self.process_name):
-                    _recreate_bot_file_for_user(self.user_id)
+                    if not self.watchdog_running or self.desired_state != 'running':
+                        continue
+                    can2, _ = self.can_start()
+                    if not can2:
+                        continue
 
-                if os.path.exists(self.process_name):
-                    print(f"🔄 AUTO-HEAL: User {self.user_id} bot stopped/crashed → Restarting (try #{self._crash_streak})")
                     self.last_restart_reason = 'AUTO_HEAL'
                     if self.start_process():
                         with self.lock:
                             self.restart_count += 1
+                        print(f"✅ AUTO-HEAL: User {self.user_id} restarted!")
             except Exception as e:
-                print(f"Watchdog error user={self.user_id}: {e}")
+                print(f"Watchdog error: {e}")
+                time.sleep(5)
 
     def can_start(self):
         sub = check_subscription_status(self.user_id)
@@ -1965,7 +2000,6 @@ class ProcessMonitor:
                 )
                 self.is_running = True
                 self.start_time = datetime.now()
-                self._last_start_attempt = time.time()
                 self.bot_status = "🟢 ACTIVE & ONLINE"
                 self._save_desired_state('running')
 
@@ -1977,9 +2011,12 @@ class ProcessMonitor:
                     conn.commit(); conn.close()
                 except: pass
 
-                def enqueue():
+                proc = self.process
+                self._last_start_ts = time.time()
+
+                def enqueue(p=proc):
                     try:
-                        for line in iter(self.process.stdout.readline, ''):
+                        for line in iter(p.stdout.readline, ''):
                             if line:
                                 ts = datetime.now().strftime('%H:%M:%S')
                                 self.output_queue.put(f"[{ts}] {line.rstrip()}")
@@ -1989,16 +2026,28 @@ class ProcessMonitor:
                                     print(f"[process_line error] {pe}")
                     except Exception as e:
                         print(f"[enqueue error user={self.user_id}] {e}")
+                    finally:
+                        try:
+                            p.wait(timeout=1)
+                        except Exception:
+                            pass
+                        with self.lock:
+                            if self.process is p:
+                                self.is_running = False
+                                self.process = None
+                                self.bot_status = "🔄 RECONNECTING..." if self.desired_state == 'running' else "🔴 OFFLINE"
+                        print(f"⚠️ Bot process exited for user={self.user_id} (rc={p.returncode})")
 
                 self.output_thread = threading.Thread(target=enqueue, daemon=True)
                 self.output_thread.start()
 
                 time.sleep(0.3)
-                if self.process.poll() is not None:
-                    exit_code = self.process.returncode
+                if proc.poll() is not None:
+                    exit_code = proc.returncode
                     print(f"⚠️ Bot process died immediately (exit={exit_code}) for user {self.user_id}")
                     self.is_running = False
-                    self.bot_status = "🔴 CRASHED"
+                    self.process = None
+                    self.bot_status = "🔄 RETRYING..."
                     return False
 
                 self._trigger_start_bio()
@@ -2080,11 +2129,6 @@ class ProcessMonitor:
 
     def get_status(self):
         self.update_logs()
-        alive = self.is_alive()
-        with self.lock:
-            self.is_running = alive
-            if not alive and self.bot_status == "🟢 ACTIVE & ONLINE":
-                self.bot_status = "🔴 OFFLINE"
         uptime = "00:00:00"
         if self.is_running and self.start_time:
             uptime = str(datetime.now() - self.start_time).split('.')[0]
@@ -2178,9 +2222,12 @@ class ProcessMonitor:
                     conn.commit(); conn.close()
                 except: pass
 
-                def enqueue():
+                proc = self.process
+                self._last_start_ts = time.time()
+
+                def enqueue(p=proc):
                     try:
-                        for line in iter(self.process.stdout.readline, ''):
+                        for line in iter(p.stdout.readline, ''):
                             if line:
                                 ts = datetime.now().strftime('%H:%M:%S')
                                 self.output_queue.put(f"[{ts}] {line.rstrip()}")
@@ -2190,6 +2237,16 @@ class ProcessMonitor:
                                     print(f"[process_line error] {pe}")
                     except Exception as e:
                         print(f"[enqueue error user={self.user_id}] {e}")
+                    finally:
+                        try:
+                            p.wait(timeout=1)
+                        except Exception:
+                            pass
+                        with self.lock:
+                            if self.process is p:
+                                self.is_running = False
+                                self.process = None
+                                self.bot_status = "🔄 RECONNECTING..." if self.desired_state == 'running' else "🔴 OFFLINE"
 
                 self.output_thread = threading.Thread(target=enqueue, daemon=True)
                 self.output_thread.start()
@@ -2265,343 +2322,318 @@ def get_monitor(user_id, create_only=True):
     return monitor
 
 
-try:
-    import fcntl as _fcntl
-except ImportError:
-    _fcntl = None
-
-_REBUILD_LOCK = threading.Lock()
-_REBUILD_RUNNING = False
-_STARTUP_RUNNING = False
-_SUPERVISOR_STARTED = False
-_SUPERVISOR_LOCK_FH = None
-
-
-def _wait_for_safe_load(base_delay=2.5, max_wait=20.0):
-    """একসাথে সব বট চালু হয়ে সার্ভার ক্র্যাশ না করার জন্য ধীরে ধীরে স্টার্ট ও লোড গার্ড"""
-    time.sleep(base_delay)
-    waited = 0.0
-    while waited < max_wait:
-        try:
-            cpu = psutil.cpu_percent(interval=0.2)
-            ram = psutil.virtual_memory().percent
-            if cpu < 85.0 and ram < 88.0:
-                break
-            print(f"[LOAD GUARD] High load (CPU={cpu:.0f}%, RAM={ram:.0f}%), pausing 2s...")
-            time.sleep(2.0)
-            waited += 2.0
-        except Exception:
-            break
-
-
-def _recreate_bot_file_for_user(user_id):
-    """ডাটাবেজের UID/PW দিয়ে বট ফাইল মিসিং থাকলে অটো তৈরি করে"""
+def ensure_all_valid_bots_running():
+    """
+    সব মেয়াদ থাকা user bot চালু আছে কিনা নিশ্চিত করে।
+    সার্ভার ক্র্যাশ/রিস্টার্টের পর বা কোনো বট থেমে গেলে অটোমেটিক চালু করে দেয়।
+    """
     try:
         conn = get_db_connection()
         c = conn.cursor()
-        c.execute('SELECT username, admin_uid, bot_uid, bot_pw, bot_file FROM users WHERE id=?', (user_id,))
-        row = c.fetchone()
-        conn.close()
-        if not row or not row[2] or not row[3]:
-            return None
-        username, admin_uid, bot_uid, bot_pw, bot_file = row
-        bot_filename = os.path.basename(bot_file) if bot_file else f"{sanitize_filename(username)}_mahir.py"
-        bot_path = os.path.join(USER_BOTS_DIR, bot_filename)
-        if not os.path.exists(MAHIR_SOURCE):
-            with open(MAHIR_SOURCE, 'w') as f:
-                f.write("# Mahir Bot\nUid, Pw = 'default', 'default'\nADMIN_UIDS = []\n")
-        shutil.copy2(MAHIR_SOURCE, bot_path)
-        ok, msg = inject_credentials_into_bot_file(bot_path, bot_uid, bot_pw, parse_admin_uids(admin_uid))
-        if not ok:
-            print(f"[AUTO-RECREATE] inject failed user={user_id}: {msg}")
-            return None
-        conn2 = get_db_connection()
-        conn2.execute('UPDATE users SET bot_file=? WHERE id=?', (bot_filename, user_id))
-        conn2.commit()
-        conn2.close()
-        return bot_path
-    except Exception as e:
-        print(f"[AUTO-RECREATE] error user={user_id}: {e}")
-        return None
-
-
-def _can_user_bot_auto_run(user_id):
-    sub = check_subscription_status(user_id)
-    if sub['status'] == 'expired':
-        return False, 'expired'
-    try:
-        conn = get_db_connection()
-        c = conn.cursor()
-        c.execute('SELECT desired_bot_state, bot_disabled_by_admin, bot_force_active FROM users WHERE id=?', (user_id,))
-        row = c.fetchone()
-        conn.close()
-        if not row:
-            return False, 'missing'
-        desired = row[0] if row[0] in ('running', 'stopped') else 'running'
-        if desired != 'running':
-            return False, 'manual_stop'
-        if row[1]:
-            return False, 'admin_disabled'
-        if get_global_stop() and not row[2]:
-            return False, 'global_stop'
-        return True, 'ok'
-    except Exception:
-        return True, 'ok'
-
-
-def startup_launch_all_bots(stagger_delay=1.0):
-    """সার্ভার চালু বা ক্র্যাশ রিকভারির পর সব valid বট নিজে থেকেই চালু করবে"""
-    global _STARTUP_RUNNING
-    _STARTUP_RUNNING = True
-    try:
-        print("\n🚀 Startup: Auto-launching all eligible bots...")
-        conn = get_db_connection()
-        c = conn.cursor()
-        c.execute('''SELECT id, bot_file FROM users 
-                     WHERE bot_uid IS NOT NULL AND bot_uid != ''
-                       AND bot_pw  IS NOT NULL AND bot_pw  != ''
-                       AND is_admin=0 AND is_agent=0
-                     ORDER BY id ASC''')
+        c.execute('''SELECT id, username, admin_uid, bot_uid, bot_pw, bot_file,
+                            desired_bot_state, bot_disabled_by_admin, bot_force_active
+                     FROM users
+                     WHERE is_admin=0 AND is_agent=0
+                       AND bot_uid IS NOT NULL AND bot_uid != ''
+                       AND bot_pw  IS NOT NULL AND bot_pw  != '' ''')
         rows = c.fetchall()
         conn.close()
+
+        global_stopped = get_global_stop()
         count = 0
-        for user_id, bot_file in rows:
-            if _REBUILD_RUNNING:
-                break
-            can, reason = _can_user_bot_auto_run(user_id)
-            if reason == 'expired':
+
+        for user_id, username, admin_uid, bot_uid, bot_pw, bot_file, desired, disabled, force_active in rows:
+            sub = check_subscription_status(user_id)
+            if sub['status'] == 'expired':
                 expire_user_bot(user_id)
                 continue
-            if not can:
+
+            desired_state = desired if desired in ('running', 'stopped') else 'running'
+            if desired_state != 'running':
+                continue
+            if disabled:
+                continue
+            if global_stopped and not force_active:
                 continue
 
-            path = os.path.join(USER_BOTS_DIR, os.path.basename(bot_file)) if bot_file else None
-            if not path or not os.path.exists(path):
-                path = _recreate_bot_file_for_user(user_id)
-            if not path or not os.path.exists(path):
-                continue
+            if not bot_file:
+                safe_name = sanitize_filename(username)
+                bot_file = f"{safe_name}_mahir.py"
+            path = bot_file if os.path.dirname(bot_file) else os.path.join(USER_BOTS_DIR, bot_file)
 
-            with monitors_lock:
-                if user_id in monitors and monitors[user_id].is_alive():
+            # Active user এর .py ফাইল না থাকলে DB থেকে অটো রিক্রিয়েট
+            if not os.path.exists(path):
+                try:
+                    if not os.path.exists(MAHIR_SOURCE):
+                        with open(MAHIR_SOURCE, 'w') as f:
+                            f.write("# Mahir Bot\nUid, Pw = 'default', 'default'\nADMIN_UIDS = []\n")
+                    shutil.copy2(MAHIR_SOURCE, path)
+                    inject_credentials_into_bot_file(path, bot_uid, bot_pw, parse_admin_uids(admin_uid))
+                    c_upd = get_db_connection()
+                    c_upd.execute('UPDATE users SET bot_file=?, bot_status="configured" WHERE id=?',
+                                  (os.path.basename(path), user_id))
+                    c_upd.commit()
+                    c_upd.close()
+                    print(f"♻️ Auto-recreated bot file for active user {user_id}: {path}")
+                except Exception as re_err:
+                    print(f"⚠️ Auto-recreate failed user {user_id}: {re_err}")
                     continue
 
+            with monitors_lock:
+                existing = monitors.get(user_id)
+                if existing and existing.process and existing.process.poll() is None:
+                    continue
+                if existing is None:
+                    m = ProcessMonitor(user_id, path)
+                    monitors[user_id] = m
+                else:
+                    m = existing
+
+            m.desired_state = 'running'
+            m.last_restart_reason = 'SERVER_AUTO_START'
+            if m.start_process():
+                count += 1
+                print(f"  ✅ Bot launched (AUTO_START): user_id={user_id} ({os.path.basename(path)})")
+        return count
+    except Exception as e:
+        print(f"Startup/Supervisor error: {e}")
+        return 0
+
+
+def startup_launch_all_bots():
+    print("\n🚀 Startup: Launching all valid bots...")
+    count = ensure_all_valid_bots_running()
+    print(f"🚀 Startup complete: {count} bots launched\n")
+    return count
+
+
+def bot_supervisor_loop():
+    time.sleep(1)
+    startup_launch_all_bots()
+    while True:
+        time.sleep(20)
+        ensure_all_valid_bots_running()
+
+
+# ============================================================
+#  REBUILD HELPERS (NEW)
+# ============================================================
+def rebuild_all_bot_files(delete_expired=True):
+    """
+    ✅ DB check করে সব bot file rebuild করে:
+       - Non-expired users: fresh mahir.py copy + DB credentials inject
+       - Expired users: bot file DELETE
+       - সব monitor stop করে দেওয়া হয়
+    Return: dict {updated, deleted_expired, failed, total}
+    """
+    # Stop all monitors first
+    with monitors_lock:
+        for uid, m in list(monitors.items()):
+            try:
+                m.watchdog_running = False
+                m.auto_restart_running = False
+                m.stop_process(manual=False)
+            except Exception as e:
+                print(f"Monitor stop error {uid}: {e}")
+        monitors.clear()
+
+    # Ensure template exists
+    if not os.path.exists(MAHIR_SOURCE):
+        with open(MAHIR_SOURCE, 'w') as f:
+            f.write("# Mahir Bot\nUid, Pw = 'default', 'default'\nADMIN_UIDS = []\n")
+
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute('''SELECT id, username, admin_uid, bot_uid, bot_pw, bot_file,
+                        subscription_expiry, registration_key
+                 FROM users 
+                 WHERE is_admin=0 AND is_agent=0
+                   AND bot_uid IS NOT NULL AND bot_uid != ''
+                   AND bot_pw  IS NOT NULL AND bot_pw  != '' ''')
+    users = c.fetchall()
+    conn.close()
+
+    updated = 0
+    deleted_expired = 0
+    failed = 0
+
+    for user_id, username, admin_uid, bot_uid, bot_pw, bot_file, sub_expiry, reg_key in users:
+        try:
+            # -- Determine expiry --
+            expiry_val = sub_expiry
+            if not expiry_val and reg_key:
+                conn2 = get_db_connection()
+                cc = conn2.cursor()
+                cc.execute('SELECT expiry_date FROM keys WHERE key=?', (reg_key,))
+                kr = cc.fetchone()
+                conn2.close()
+                if kr:
+                    expiry_val = kr[0]
+
+            is_expired = False
+            if expiry_val:
+                try:
+                    if datetime.fromisoformat(expiry_val) < datetime.now():
+                        is_expired = True
+                except:
+                    pass
+
+            # -- Determine bot file path --
+            if bot_file:
+                bot_path = bot_file if os.path.dirname(bot_file) else os.path.join(USER_BOTS_DIR, bot_file)
+            else:
+                safe_name = sanitize_filename(username)
+                bot_filename = f"{safe_name}_mahir.py"
+                bot_path = os.path.join(USER_BOTS_DIR, bot_filename)
+
+            # -- Expired: DELETE file --
+            if is_expired and delete_expired:
+                if os.path.exists(bot_path):
+                    try:
+                        os.remove(bot_path)
+                        print(f"🗑️ Deleted expired: {bot_path}")
+                    except Exception as e:
+                        print(f"Delete error: {e}")
+                conn3 = get_db_connection()
+                c3 = conn3.cursor()
+                c3.execute('UPDATE users SET bot_status="expired", bot_pid=NULL, desired_bot_state="stopped" WHERE id=?',
+                           (user_id,))
+                conn3.commit()
+                conn3.close()
+                deleted_expired += 1
+                continue
+
+            # -- Non-expired: rebuild fresh --
+            shutil.copy2(MAHIR_SOURCE, bot_path)
+
+            admin_list = parse_admin_uids(admin_uid)
+            ok, msg = inject_credentials_into_bot_file(bot_path, bot_uid, bot_pw, admin_list)
+            if not ok:
+                print(f"❌ Inject failed for {username}: {msg}")
+                failed += 1
+                continue
+
+            bot_filename = os.path.basename(bot_path)
+            conn4 = get_db_connection()
+            c4 = conn4.cursor()
+            c4.execute('UPDATE users SET bot_file=?, bot_status="configured" WHERE id=?',
+                       (bot_filename, user_id))
+            conn4.commit()
+            conn4.close()
+
+            updated += 1
+            print(f"✅ Rebuilt: {bot_filename} (user={username})")
+
+        except Exception as e:
+            print(f"Rebuild error user {user_id}: {e}")
+            failed += 1
+
+    print(f"🔁 Rebuild done: updated={updated}, expired_deleted={deleted_expired}, failed={failed}, total={len(users)}")
+    return {
+        'updated': updated,
+        'deleted_expired': deleted_expired,
+        'failed': failed,
+        'total': len(users)
+    }
+
+
+def _start_all_eligible_bots():
+    """
+    ✅ সব eligible bot start করে:
+       - desired_state == 'running'
+       - not expired
+       - not admin-disabled
+       - file exist করে
+    Return: (success, fail, skipped)
+    """
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute('''SELECT id, bot_file FROM users 
+                 WHERE bot_file IS NOT NULL AND bot_uid IS NOT NULL
+                   AND is_admin=0 AND is_agent=0''')
+    users = c.fetchall()
+    conn.close()
+
+    success = 0
+    fail = 0
+    skipped = 0
+
+    for user_id, bot_file in users:
+        if not bot_file:
+            skipped += 1
+            continue
+
+        sub = check_subscription_status(user_id)
+        if sub['status'] == 'expired':
+            skipped += 1
+            continue
+
+        try:
+            conn_ds = get_db_connection()
+            cds = conn_ds.cursor()
+            cds.execute('SELECT desired_bot_state, bot_disabled_by_admin FROM users WHERE id=?', (user_id,))
+            ds = cds.fetchone()
+            conn_ds.close()
+            desired = (ds[0] if ds and ds[0] else 'running')
+            disabled = ds[1] if ds else 0
+            if desired != 'running' or disabled:
+                skipped += 1
+                continue
+            if get_global_stop():
+                conn_fa = get_db_connection()
+                cfa = conn_fa.cursor()
+                cfa.execute('SELECT bot_force_active FROM users WHERE id=?', (user_id,))
+                fa = cfa.fetchone()
+                conn_fa.close()
+                if not (fa and fa[0]):
+                    skipped += 1
+                    continue
+        except Exception:
+            pass
+
+        path = os.path.join(USER_BOTS_DIR, bot_file)
+        if not os.path.exists(path):
+            fail += 1
+            continue
+
+        with monitors_lock:
+            if user_id in monitors:
+                existing = monitors[user_id]
+                if existing.is_running and existing.process and existing.process.poll() is None:
+                    success += 1
+                    continue
+
+        try:
             m = ProcessMonitor(user_id, path)
             with monitors_lock:
                 monitors[user_id] = m
-            m.last_restart_reason = 'SERVER_STARTUP'
+            m.last_restart_reason = 'REBUILD_RESTART'
             if m.start_process():
-                count += 1
-                print(f"  ✅ Bot launched ({count}): user_id={user_id} ({os.path.basename(path)})")
-            _wait_for_safe_load(stagger_delay)
-        print(f"🚀 Startup complete: {count} bots launched\n")
-        return count
-    except Exception as e:
-        print(f"Startup error: {e}")
-        return 0
-    finally:
-        _STARTUP_RUNNING = False
-
-
-def global_supervisor_loop():
-    """প্রতি ১৫ সেকেন্ডে সব বট চেক করে — কোনো active ও non-expired বট বন্ধ থাকলে নিজ থেকেই অন করে দেবে"""
-    time.sleep(15)
-    while True:
-        try:
-            conn = get_db_connection()
-            c = conn.cursor()
-            c.execute('''SELECT id, bot_file FROM users
-                         WHERE is_admin=0 AND is_agent=0
-                           AND bot_uid IS NOT NULL AND bot_uid != ''
-                           AND bot_pw  IS NOT NULL AND bot_pw  != '' ''')
-            rows = c.fetchall()
-            conn.close()
-
-            for user_id, bot_file in rows:
-                if _REBUILD_RUNNING or _STARTUP_RUNNING:
-                    break
-                can, reason = _can_user_bot_auto_run(user_id)
-                if reason == 'expired':
-                    expire_user_bot(user_id)
-                    continue
-                if not can:
-                    continue
-
-                with monitors_lock:
-                    m = monitors.get(user_id)
-
-                if m is None:
-                    path = os.path.join(USER_BOTS_DIR, os.path.basename(bot_file)) if bot_file else None
-                    if not path or not os.path.exists(path):
-                        path = _recreate_bot_file_for_user(user_id)
-                    if path and os.path.exists(path):
-                        m = ProcessMonitor(user_id, path)
-                        with monitors_lock:
-                            monitors[user_id] = m
-                        m.last_restart_reason = 'SUPERVISOR_AUTO_ON'
-                        if m.start_process():
-                            print(f"🛡️ Auto-Check: Turned ON missing bot for user={user_id}")
-                        _wait_for_safe_load(1.0)
-                elif not m.is_alive() and not m.watchdog_running:
-                    if not os.path.exists(m.process_name):
-                        _recreate_bot_file_for_user(user_id)
-                    if os.path.exists(m.process_name):
-                        m.watchdog_running = True
-                        m.watchdog_thread = threading.Thread(target=m._expiry_watchdog, daemon=True)
-                        m.watchdog_thread.start()
-                        m.last_restart_reason = 'SUPERVISOR_HEAL'
-                        if m.start_process():
-                            print(f"🛡️ Auto-Check: Restarted dead bot for user={user_id}")
-                        _wait_for_safe_load(1.0)
+                success += 1
+            else:
+                fail += 1
         except Exception as e:
-            print(f"[SUPERVISOR] error: {e}")
-        time.sleep(15)
+            print(f"Start error user {user_id}: {e}")
+            fail += 1
 
-
-def rebuild_all_bot_files(delete_expired=True):
-    """
-    আগের মতোই সবগুলো বট ফাইল একসাথে সাথে সাথেই আপডেট করবে।
-    """
-    global _REBUILD_RUNNING
-    with _REBUILD_LOCK:
-        _REBUILD_RUNNING = True
-        try:
-            # পুরোনো সব চলমান মনিটর বন্ধ করা
-            with monitors_lock:
-                for uid_k, m in list(monitors.items()):
-                    try:
-                        m.watchdog_running = False
-                        m.auto_restart_running = False
-                        m.stop_process(manual=False)
-                    except Exception as e:
-                        print(f"Monitor stop error {uid_k}: {e}")
-                monitors.clear()
-
-            if not os.path.exists(MAHIR_SOURCE):
-                with open(MAHIR_SOURCE, 'w') as f:
-                    f.write("# Mahir Bot\nUid, Pw = 'default', 'default'\nADMIN_UIDS = []\n")
-
-            conn = get_db_connection()
-            c = conn.cursor()
-            c.execute('''SELECT id, username, admin_uid, bot_uid, bot_pw, bot_file
-                         FROM users
-                         WHERE is_admin=0 AND is_agent=0
-                           AND bot_uid IS NOT NULL AND bot_uid != ''
-                           AND bot_pw  IS NOT NULL AND bot_pw  != ''
-                         ORDER BY id ASC''')
-            users = c.fetchall()
-            conn.close()
-
-            updated = 0
-            deleted_expired = 0
-            failed = 0
-
-            for user_id, username, admin_uid, bot_uid, bot_pw, bot_file in users:
-                try:
-                    sub = check_subscription_status(user_id)
-                    if sub['status'] == 'expired' and delete_expired:
-                        expire_user_bot(user_id)
-                        deleted_expired += 1
-                        continue
-
-                    bot_filename = os.path.basename(bot_file) if bot_file else f"{sanitize_filename(username)}_mahir.py"
-                    bot_path = os.path.join(USER_BOTS_DIR, bot_filename)
-
-                    shutil.copy2(MAHIR_SOURCE, bot_path)
-                    admin_list = parse_admin_uids(admin_uid)
-                    ok, msg = inject_credentials_into_bot_file(bot_path, bot_uid, bot_pw, admin_list)
-                    if not ok:
-                        print(f"❌ Inject failed for {username}: {msg}")
-                        failed += 1
-                        continue
-
-                    conn4 = get_db_connection()
-                    conn4.execute('UPDATE users SET bot_file=?, bot_status="configured" WHERE id=?',
-                                  (bot_filename, user_id))
-                    conn4.commit()
-                    conn4.close()
-                    updated += 1
-                    print(f"✅ Rebuilt: {bot_filename} (user={username})")
-                except Exception as e:
-                    print(f"Rebuild error user {user_id}: {e}")
-                    failed += 1
-
-            print(f"🔁 All files rebuilt together: updated={updated}, expired_deleted={deleted_expired}, failed={failed}, total={len(users)}")
-            return {
-                'updated': updated,
-                'deleted_expired': deleted_expired,
-                'failed': failed,
-                'total': len(users)
-            }
-        finally:
-            _REBUILD_RUNNING = False
-
-
-def _start_all_eligible_bots(stagger_delay=1.0):
-    global _STARTUP_RUNNING
-    _STARTUP_RUNNING = True
-    try:
-        conn = get_db_connection()
-        c = conn.cursor()
-        c.execute('''SELECT id, bot_file FROM users 
-                     WHERE bot_uid IS NOT NULL AND bot_uid != ''
-                       AND bot_pw  IS NOT NULL AND bot_pw  != ''
-                       AND is_admin=0 AND is_agent=0
-                     ORDER BY id ASC''')
-        users = c.fetchall()
-        conn.close()
-
-        success = 0
-        fail = 0
-        skipped = 0
-
-        for user_id, bot_file in users:
-            if _REBUILD_RUNNING:
-                break
-            can, reason = _can_user_bot_auto_run(user_id)
-            if not can:
-                skipped += 1
-                continue
-
-            path = os.path.join(USER_BOTS_DIR, os.path.basename(bot_file)) if bot_file else None
-            if not path or not os.path.exists(path):
-                path = _recreate_bot_file_for_user(user_id)
-            if not path or not os.path.exists(path):
-                fail += 1
-                continue
-
-            with monitors_lock:
-                if user_id in monitors and monitors[user_id].is_alive():
-                    success += 1
-                    continue
-
-            try:
-                m = ProcessMonitor(user_id, path)
-                with monitors_lock:
-                    monitors[user_id] = m
-                m.last_restart_reason = 'AUTO_START'
-                if m.start_process():
-                    success += 1
-                    _wait_for_safe_load(stagger_delay)
-                else:
-                    fail += 1
-            except Exception as e:
-                print(f"Start error user {user_id}: {e}")
-                fail += 1
-
-        print(f"🚀 Auto-Start summary: success={success}, failed={fail}, skipped={skipped}")
-        return success, fail, skipped
-    finally:
-        _STARTUP_RUNNING = False
-
-
-def start_bots_background(stagger_delay=1.0):
-    threading.Thread(target=_start_all_eligible_bots, args=(stagger_delay,), daemon=True).start()
+    print(f"🚀 Start summary: success={success}, failed={fail}, skipped={skipped}")
+    return success, fail, skipped
 
 
 def reset_all_bots():
-    rebuild_all_bot_files(delete_expired=True)
-    start_bots_background(stagger_delay=1.0)
-    return 1, 0
+    """
+    ✅ Reset All → 
+      1) Rebuild all bot files from mahir.py + DB credentials
+      2) Delete expired bot files
+      3) Start all eligible bots
+    """
+    result = rebuild_all_bot_files(delete_expired=True)
+    success, fail, skipped = _start_all_eligible_bots()
+
+    print(f"✅ Reset All complete: rebuilt={result['updated']}, "
+          f"expired_deleted={result['deleted_expired']}, "
+          f"started={success}, fail={fail}, skipped={skipped}")
+    return success, fail
 
 
 # ============================================================
@@ -6308,7 +6340,7 @@ document.getElementById('adminModal') && document.getElementById('adminModal').a
 function updateAdminUIDs(){var input=document.getElementById('adminUidsInput').value;var uids=input.split(',').map(function(s){return s.trim();}).filter(function(s){return s;});if(!uids.length){showNotification('Enter UIDs','error');return;}var btn=document.getElementById('adminUidsBtn');setLoading(btn,true);fetch('/api/admin_uids',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uids:uids})}).then(function(r){return r.json();}).then(function(data){setLoading(btn,false);if(data.status==='success'){showNotification('Updated!','success');setTimeout(updateUI,3000);}else showNotification('Failed','error');});}
 function updateBotCreds(){var uid=document.getElementById('botUidInput').value.trim();var pw=document.getElementById('botPwInput').value.trim();if(!uid||!pw){showNotification('Fill both','error');return;}var btn=document.getElementById('botCredsBtn');setLoading(btn,true);fetch('/api/bot_creds',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:uid,pw:pw})}).then(function(r){return r.json();}).then(function(data){setLoading(btn,false);if(data.status==='success'){showNotification('Updated!','success');setTimeout(updateUI,3000);amAfterCreds();}else showNotification('Failed','error');});}
 var AM={cur:'add',busy:false,friends:[],hist:[],tries:0};
-var AM_ORDER=['add','remove','friend_list','guild_join','guild_leave','equip_emote','bio'];
+var AM_ORDER=['add','remove','friend_list','guild_join','guild_leave','equip_emote','bio','name_change'];
 var AM_DEF={
  add:{t:'Add Friend',ic:'fa-user-plus',d:'Send a friend request from the bot account.',f:[{k:'friend_uid',l:'Friend UID',ph:'e.g. 1234567890',m:'n'}],b:'Send Request'},
  remove:{t:'Remove Friend',ic:'fa-user-minus',d:'Remove a player from the bot friend list.',f:[{k:'friend_uid',l:'Friend UID',ph:'e.g. 1234567890',m:'n'}],b:'Remove Friend',c:'Remove this friend?'},
@@ -6316,7 +6348,8 @@ var AM_DEF={
  guild_join:{t:'Join Guild',ic:'fa-shield-alt',d:'Send a join request to a guild.',f:[{k:'guild_id',l:'Guild ID',ph:'e.g. 3000000000',m:'n'}],b:'Join Guild'},
  guild_leave:{t:'Leave Guild',ic:'fa-sign-out-alt',d:'Leave the current guild. The Guild ID is optional.',f:[{k:'guild_id',l:'Guild ID (optional)',ph:'auto-detect',m:'n',opt:1}],b:'Leave Guild',c:'Leave the guild now?'},
  equip_emote:{t:'Equip Emote',ic:'fa-smile',d:'Equip the bot emote.',f:[],b:'Equip Emote'},
- bio:{t:'Auto Bio',ic:'fa-magic',d:'Apply the official auto bio to your bot account.',f:[],b:'Apply Auto Bio'}
+ bio:{t:'Auto Bio',ic:'fa-magic',d:'Apply the official auto bio to your bot account.',f:[],b:'Apply Auto Bio'},
+ name_change:{t:'Name Change',ic:'fa-edit',d:'Change the bot in-game nickname (MajorModifyNickname).',f:[{k:'nickname',l:'New Nickname',ph:'e.g. MAHIR_BOT'}],b:'Change Name',c:'Change bot nickname now?'}
 };
 function amEl(id){return document.getElementById(id);}
 function amEsc(v){return escapeHtml(String(v==null?'':v));}
@@ -7456,7 +7489,7 @@ def owner_stop_all_bots():
         for uid, m in list(monitors.items()):
             try:
                 m.watchdog_running = False
-                m.stop_process()
+                m.stop_process(manual=False)
             except: pass
     flash('🛑 All bots STOPPED globally!', 'success')
     return redirect(url_for('owner_dashboard'))
@@ -7467,9 +7500,8 @@ def owner_start_all_bots():
     if not session.get('is_admin'):
         return redirect(url_for('owner_login'))
     set_setting('global_bot_stop', '0')
-    res = rebuild_all_bot_files(delete_expired=True)
-    start_bots_background(stagger_delay=1.0)
-    flash(f'✅ Global stop OFF! {res["updated"]}টি ফাইল আপডেট হয়েছে — বটগুলো নিজ থেকেই চালু ও চেক হচ্ছে।', 'success')
+    success, fail = reset_all_bots()
+    flash(f'✅ Global stop OFF! Rebuilt + {success} bots started.', 'success')
     return redirect(url_for('owner_dashboard'))
 
 
@@ -7503,7 +7535,7 @@ def owner_force_start_bot(user_id):
                 if user_id in monitors:
                     try:
                         monitors[user_id].watchdog_running = False
-                        monitors[user_id].stop_process()
+                        monitors[user_id].stop_process(manual=False)
                     except: pass
                     del monitors[user_id]
             m = ProcessMonitor(user_id, path)
@@ -7531,7 +7563,7 @@ def owner_disable_user(user_id):
         if user_id in monitors:
             try:
                 monitors[user_id].watchdog_running = False
-                monitors[user_id].stop_process()
+                monitors[user_id].stop_process(manual=False)
             except: pass
     flash('🛑 User bot DISABLED with custom reason.', 'success')
     return redirect(request.referrer or url_for('owner_dashboard'))
@@ -7555,7 +7587,7 @@ def owner_toggle_user_bot(user_id):
                 if user_id in monitors:
                     try:
                         monitors[user_id].watchdog_running = False
-                        monitors[user_id].stop_process()
+                        monitors[user_id].stop_process(manual=False)
                     except: pass
             flash('🛑 User bot DISABLED.', 'success')
         else:
@@ -7600,7 +7632,7 @@ def owner_recreate_bot(user_id):
             if user_id in monitors:
                 try:
                     monitors[user_id].watchdog_running = False
-                    monitors[user_id].stop_process()
+                    monitors[user_id].stop_process(manual=False)
                 except: pass
                 try: del monitors[user_id]
                 except: pass
@@ -7688,7 +7720,7 @@ def owner_delete_key(key_id):
             if uid in monitors:
                 try:
                     monitors[uid].watchdog_running = False
-                    monitors[uid].stop_process()
+                    monitors[uid].stop_process(manual=False)
                 except: pass
                 del monitors[uid]
         if bf:
@@ -7775,7 +7807,7 @@ def owner_delete_user(user_id):
         if user_id in monitors:
             try:
                 monitors[user_id].watchdog_running = False
-                monitors[user_id].stop_process()
+                monitors[user_id].stop_process(manual=False)
             except: pass
             del monitors[user_id]
     flash('User deleted', 'success')
@@ -7923,10 +7955,11 @@ def _renew_subscription(user_id, redirect_endpoint):
                     except Exception as _e:
                         print(f"Renewal recreate error: {_e}")
 
-    c.execute('''UPDATE users SET subscription_expiry=?, bot_status=?
+    c.execute('''UPDATE users SET subscription_expiry=?, bot_status=?, desired_bot_state='running'
                  WHERE id=?''',
               (new_expiry.isoformat(), new_bot_status, user_id))
     conn.commit(); conn.close()
+    threading.Thread(target=ensure_all_valid_bots_running, daemon=True).start()
 
     extended_by = session.get('username', 'Unknown')
     if session.get('is_admin') or session.get('owner_mode'):
@@ -8127,7 +8160,7 @@ def configure_bot():
             try:
                 monitors[user_id].watchdog_running = False
                 monitors[user_id].auto_restart_running = False
-                monitors[user_id].stop_process()
+                monitors[user_id].stop_process(manual=False)
             except Exception as e:
                 print(f"Old monitor stop error: {e}")
             try: del monitors[user_id]
@@ -8637,11 +8670,20 @@ def owner_upload_mahir():
         flash(f'❌ Only "mahir.py"! Yours: {file.filename}', 'error')
         return redirect(url_for('owner_dashboard'))
 
+    # Save new template
     file.save(MAHIR_SOURCE)
-    res = rebuild_all_bot_files(delete_expired=True)
-    start_bots_background(stagger_delay=1.0)
+
+    # ✅ Rebuild all bot files with new template + DB creds + delete expired
+    result = rebuild_all_bot_files(delete_expired=True)
+
+    # ✅ Start all eligible bots
+    success, fail, skipped = _start_all_eligible_bots()
+
     flash(
-        f'✅ mahir.py আপডেট! একসাথে {res["updated"]}টি ফাইল আপডেট ও {res["deleted_expired"]}টি expired ডিলিট হয়েছে — বটগুলো নিজ থেকেই চালু ও চেক হচ্ছে!',
+        f'✅ mahir.py updated! '
+        f'Bots rebuilt: {result["updated"]}, '
+        f'Expired deleted: {result["deleted_expired"]}, '
+        f'Started: {success}, Failed: {fail}, Skipped: {skipped}',
         'success'
     )
     return redirect(url_for('owner_dashboard'))
@@ -8671,7 +8713,7 @@ def _handle_db_upload(redirect_endpoint):
         for uid, m in list(monitors.items()):
             try:
                 m.watchdog_running = False
-                m.stop_process()
+                m.stop_process(manual=False)
             except: pass
         monitors.clear()
     try:
@@ -8687,10 +8729,17 @@ def _handle_db_upload(redirect_endpoint):
         flash(f'❌ Replace error: {e}', 'error')
         return redirect(url_for(redirect_endpoint))
 
-    res = rebuild_all_bot_files(delete_expired=True)
-    start_bots_background(stagger_delay=1.0)
+    # ✅ Rebuild all bot files from new DB + fresh mahir.py + delete expired
+    result = rebuild_all_bot_files(delete_expired=True)
+
+    # ✅ Start all eligible bots
+    success, fail, skipped = _start_all_eligible_bots()
+
     flash(
-        f'✅ DB আপলোড! একসাথে {res["updated"]}টি ফাইল আপডেট হয়েছে — বটগুলো নিজ থেকেই চালু ও চেক হচ্ছে!',
+        f'✅ DB uploaded! '
+        f'Bots rebuilt: {result["updated"]}, '
+        f'Expired deleted: {result["deleted_expired"]}, '
+        f'Started: {success}, Failed: {fail}, Skipped: {skipped}',
         'success'
     )
     return redirect(url_for(redirect_endpoint))
@@ -8707,12 +8756,8 @@ def owner_upload_users_db():
 def owner_reset_all_bots():
     if not session.get('is_admin'):
         return redirect(url_for('owner_login'))
-    res = rebuild_all_bot_files(delete_expired=True)
-    start_bots_background(stagger_delay=1.0)
-    flash(
-        f'🔄 একসাথে {res["updated"]}টি ফাইল রিবিল্ড হয়েছে (Expired ডিলিট: {res["deleted_expired"]}) — সব বট নিজ থেকেই চালু ও চেক হচ্ছে!',
-        'success'
-    )
+    success, fail = reset_all_bots()
+    flash(f'🔄 Reset complete: {success} bots started, {fail} failed. All bot files were rebuilt from mahir.py + DB creds, expired files deleted.', 'success')
     return redirect(url_for('owner_dashboard'))
 
 
@@ -8873,7 +8918,7 @@ def api_owner_force_all_login():
                 try:
                     monitors[user_id].watchdog_running = False
                     monitors[user_id].auto_restart_running = False
-                    monitors[user_id].stop_process()
+                    monitors[user_id].stop_process(manual=False)
                 except:
                     pass
                 try:
@@ -9057,7 +9102,7 @@ def api_update_bot_creds():
     data = request.get_json(silent=True) or {}
     new_uid = str(data.get('uid') or '').strip()
     new_pw = str(data.get('pw') or '').strip()
-    if not re.fullmatch(r"[0-9A-Za-z_.@:-]{1,256}", new_uid) or not re.fullmatch(r"[^\s'\"\\]{1,2048}", new_pw):
+    if not re.fullmatch(r"[0-9A-Za-z_.@-]{1,128}", new_uid) or not re.fullmatch(r"[^\s'\"\\]{1,1024}", new_pw):
         return jsonify({'status': 'error', 'message': 'Invalid UID or password format'}), 400
     m = get_monitor(user_id)
     if not m:
@@ -9091,7 +9136,7 @@ def api_update_bot_creds():
 #  ACCOUNT MANAGEMENT API  (direct game-server calls, JWT from uid/pw)
 # ============================================================
 ACCT_MIN_GAP = {'add': 1.5, 'remove': 1.0, 'friend_list': 2.0, 'guild_join': 3.0,
-                'guild_leave': 3.0, 'equip_emote': 3.0, 'bio': 5.0}
+                'guild_leave': 3.0, 'equip_emote': 3.0, 'bio': 5.0, 'name_change': 3.0}
 _ACCT_RATE = {}
 _ACCT_RATE_LOCK = threading.Lock()
 _IDENT_TRY = {}
@@ -9122,6 +9167,19 @@ def _run_account_action(ctx, action, params):
         clan = m.bot_clan_id
     res = ff_action(ctx['uid'], ctx['pw'], ctx['bot_file'], action, params,
                     known_clan_id=clan if str(clan).isdigit() else None)
+    if action == 'name_change' and res.get('ok'):
+        new_nick = res.get('nickname') or params.get('nickname')
+        if new_nick:
+            with m.lock:
+                m.bot_name = new_nick
+            try:
+                conn = get_db_connection()
+                conn.execute("UPDATE users SET bot_name=?, bot_name_uid=? WHERE id=?",
+                             (new_nick, str(ctx['uid']), ctx['user_id']))
+                conn.commit()
+                conn.close()
+            except Exception as e:
+                print(f"[FF] store new nickname error: {e}")
     try:
         ff_sync_identity(ctx['user_id'], ctx['uid'], ctx['pw'], ctx['bot_file'], force=False)
     except Exception:
@@ -9148,7 +9206,8 @@ def api_account_action():
         params = {'bio': get_auto_bio()}
     else:
         params = {'friend_uid': data.get('friend_uid') or data.get('uid'),
-                  'guild_id': data.get('guild_id'), 'bio': data.get('bio')}
+                  'guild_id': data.get('guild_id'), 'bio': data.get('bio'),
+                  'nickname': data.get('nickname')}
     try:
         res = _run_account_action(ctx, action, params)
     except FFError as e:
@@ -9466,31 +9525,40 @@ def api_detect_missing():
 
 
 # ============================================================
-#  MAIN & AUTO-START SUPERVISOR (WORKS IN PYTHON & GUNICORN)
+#  MAIN
 # ============================================================
-def ensure_background_workers_started():
-    global _SUPERVISOR_STARTED, _SUPERVISOR_LOCK_FH
-    if _SUPERVISOR_STARTED:
-        return
-    if _fcntl is not None:
-        try:
-            fh = open(".bot_supervisor.lock", "w")
-            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-            _SUPERVISOR_LOCK_FH = fh
-        except OSError:
+_bg_services_started = False
+_bg_services_lock = threading.Lock()
+
+
+def start_background_services():
+    global _bg_services_started
+    with _bg_services_lock:
+        if _bg_services_started:
             return
-    _SUPERVISOR_STARTED = True
+        _bg_services_started = True
+
     if not os.path.exists(MAHIR_SOURCE):
         with open(MAHIR_SOURCE, 'w') as f:
             f.write("# Mahir Bot\nUid, Pw = 'default', 'default'\nADMIN_UIDS = []\n")
-    threading.Thread(target=startup_launch_all_bots, daemon=True).start()
-    threading.Thread(target=global_supervisor_loop, daemon=True).start()
+
+    try:
+        init_db()
+        migrate_db()
+        backfill_created_by_agent()
+    except Exception as _e:
+        print(f"[STARTUP] DB init warning: {_e}")
+
+    threading.Thread(target=check_all_expired_bots, daemon=True).start()
     threading.Thread(target=cleanup_trial_keys, daemon=True).start()
+    threading.Thread(target=bot_supervisor_loop, daemon=True).start()
 
 
-ensure_background_workers_started()
+if __name__ != '__main__':
+    start_background_services()
 
 if __name__ == '__main__':
+    start_background_services()
     print("""
     ╔══════════════════════════════════════════════════════════╗
     ║       MAHIR PANEL — OWNER EDITION                        ║
