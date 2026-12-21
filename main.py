@@ -873,7 +873,7 @@ except Exception as _ff_crypto_err:
 
 FF_AES_KEY = b"4>!?DMF*4U+:T$.4"
 FF_AES_IV = b"tru1*eN!tIC.b}j~"
-FF_EMOTE_BINARY = bytes.fromhex("CAF683222A25C7BEFEB51F59544DB313")
+# Dynamic Emote Equip (fields = {"6": {"1": 1, "2": 909000001}})
 FF_OAUTH_URL = "https://100067.connect.garena.com/oauth/guest/token/grant"
 FF_OAUTH_SECRET = "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
 FF_PLAY_PACKAGE = "com.dts.freefireth"
@@ -907,11 +907,19 @@ def _pb_varint(n):
 
 def _pb_build(fields):
     out = bytearray()
-    for fnum, val in fields:
+    items = fields.items() if isinstance(fields, dict) else fields
+    for fnum, val in items:
+        fnum = int(fnum)
         if isinstance(val, bool):
             val = int(val)
         if isinstance(val, int):
             out += _pb_varint((fnum << 3) | 0) + _pb_varint(val)
+        elif isinstance(val, dict):
+            nested = _pb_build(val)
+            out += _pb_varint((fnum << 3) | 2) + _pb_varint(len(nested)) + nested
+        elif isinstance(val, list):
+            for sub in val:
+                out += _pb_build({fnum: sub})
         else:
             raw = val.encode("utf-8") if isinstance(val, str) else bytes(val)
             out += _pb_varint((fnum << 3) | 2) + _pb_varint(len(raw)) + raw
@@ -1412,9 +1420,7 @@ def ff_action(uid, pw, bot_file, action, params=None, known_clan_id=None):
         return _ff_result(status == 200, msg, http=status, guild_id=str(clan or ""))
 
     if action == "equip_emote":
-        sess, status, raw = ff_call(uid, pw, bot_file, "ChooseEmote", FF_EMOTE_BINARY,
-                                    ua="UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)")
-        return _ff_result(status == 200, "Emote equipped" if status == 200 else f"HTTP {status}", http=status)
+        return MaHiR_choose_emote(uid, pw, bot_file)
 
     if action == "bio":
         text = str(p.get("bio") or "").strip()
@@ -1454,6 +1460,18 @@ def ff_action(uid, pw, bot_file, action, params=None, known_clan_id=None):
 
     raise FFError("Unknown action")
 
+def MaHiR_choose_emote(uid, pw, bot_file, emote_id=909000001, slot_id=1):
+    fields = {"6": {"1": int(slot_id), "2": int(emote_id)}}
+    body = _ff_encrypt(_pb_build(fields))
+    sess, status, raw = ff_call(
+        uid, pw, bot_file, "ChooseEmote", body,
+        ua="UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
+    )
+    return _ff_result(
+        status == 200,
+        f"Emote equipped ({emote_id})" if status == 200 else f"HTTP {status}",
+        http=status
+    )
 
 def ff_sync_identity(user_id, uid, pw, bot_file=None, force=True):
     sess = ff_session(uid, pw, bot_file, force=force)
