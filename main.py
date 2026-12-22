@@ -7978,9 +7978,15 @@ def _renew_subscription(user_id, redirect_endpoint):
                     except Exception as _e:
                         print(f"Renewal recreate error: {_e}")
 
-    c.execute('''UPDATE users SET subscription_expiry=?, bot_status=?
-                 WHERE id=?''',
-              (new_expiry.isoformat(), new_bot_status, user_id))
+    new_desired = 'running' if cur_bot_status == 'expired' else None
+    if new_desired:
+        c.execute('''UPDATE users SET subscription_expiry=?, bot_status=?, desired_bot_state=?
+                     WHERE id=?''',
+                  (new_expiry.isoformat(), new_bot_status, new_desired, user_id))
+    else:
+        c.execute('''UPDATE users SET subscription_expiry=?, bot_status=?
+                     WHERE id=?''',
+                  (new_expiry.isoformat(), new_bot_status, user_id))
     conn.commit(); conn.close()
 
     extended_by = session.get('username', 'Unknown')
