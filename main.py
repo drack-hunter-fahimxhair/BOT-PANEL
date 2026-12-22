@@ -8814,6 +8814,20 @@ def api_status():
     monitor = get_monitor(user_id)
     if monitor:
         sd = monitor.get_status()
+        if not sd.get('is_running'):
+            try:
+                conn_pid = get_db_connection()
+                prow = conn_pid.execute('SELECT bot_pid, bot_name FROM users WHERE id=?', (user_id,)).fetchone()
+                conn_pid.close()
+                if prow and prow[0]:
+                    p_os = psutil.Process(int(prow[0]))
+                    if p_os.is_running() and p_os.status() != psutil.STATUS_ZOMBIE:
+                        sd['is_running'] = True
+                        sd['bot_status'] = '🟢 ACTIVE & ONLINE'
+                        if prow[1] and sd.get('bot_name') in ('N/A', '', None):
+                            sd['bot_name'] = prow[1]
+            except Exception:
+                pass
         sd['desired_state'] = getattr(monitor, 'desired_state', 'running')
         sd['last_restart_reason'] = getattr(monitor, 'last_restart_reason', None)
         sub = check_subscription_status(user_id)
@@ -9545,25 +9559,63 @@ def api_detect_missing():
 
 
 # ============================================================
+#  BACKGROUND SERVICES (Works with BOTH Gunicorn & python3 main.py)
+# ============================================================
+_BG_LOCK_FD = None
+_BG_STARTED = False
+_BG_INIT_LOCK = threading.Lock()
+
+
+def start_background_services():
+    global _BG_LOCK_FD, _BG_STARTED
+    with _BG_INIT_LOCK:
+        if _BG_STARTED:
+            return
+        try:
+            import fcntl
+            fd = open("/tmp/mahir_bg_services.lock", "w")
+            try:
+                fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _BG_LOCK_FD = fd
+            except BlockingIOError:
+                fd.close()
+                _BG_STARTED = True
+                print("[BG] Another worker holds lock; skipping duplicate background threads.")
+                return
+        except Exception as _fe:
+            print(f"[BG] flock note: {_fe}")
+
+        _BG_STARTED = True
+        if not os.path.exists(MAHIR_SOURCE):
+            try:
+                with open(MAHIR_SOURCE, 'w') as f:
+                    f.write("# Mahir Bot\nUid, Pw = 'default', 'default'\nADMIN_UIDS = []\n")
+            except Exception:
+                pass
+
+        threading.Thread(target=startup_launch_all_bots, daemon=True).start()
+        threading.Thread(target=cleanup_trial_keys, daemon=True).start()
+        threading.Thread(target=keep_all_bots_online_loop, daemon=True).start()
+        threading.Thread(target=hourly_reset_all_bots_loop, daemon=True).start()
+        print("✅ [BG] Background services started (Startup + 10s Watchdog + 1h Reset)")
+
+
+# Gunicorn দিয়ে main:app রান হলেও যেন সব থ্রেড চালু হয়:
+start_background_services()
+
+
+# ============================================================
 #  MAIN
 # ============================================================
 if __name__ == '__main__':
-    if not os.path.exists(MAHIR_SOURCE):
-        with open(MAHIR_SOURCE, 'w') as f:
-            f.write("# Mahir Bot\nUid, Pw = 'default', 'default'\nADMIN_UIDS = []\n")
-
-    threading.Thread(target=startup_launch_all_bots, daemon=True).start()
-    threading.Thread(target=cleanup_trial_keys, daemon=True).start()
-    threading.Thread(target=keep_all_bots_online_loop, daemon=True).start()
-    threading.Thread(target=hourly_reset_all_bots_loop, daemon=True).start()
-
     print("""
     ╔══════════════════════════════════════════════════════════╗
     ║       MAHIR PANEL — OWNER EDITION                        ║
     ║       Port: 8080  |  Owner Panel: /owner/login           ║
     ║       Agent Panel: /agent/login                          ║
-    ║       Owner Login: /owner/login                                 ║
+    ║       Owner Login: /owner/login                          ║
     ║       DB Download Password: MAHIRDB                      ║
     ╚══════════════════════════════════════════════════════════╝
     """)
-    app.run(host='0.0.0.0', port=8080, debug=False, threaded=True)
+    port = int(os.environ.get("PORT", 8080))
+    app.run(host='0.0.0.0', port=port, debug=False, threaded=True)
