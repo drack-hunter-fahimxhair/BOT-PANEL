@@ -1143,11 +1143,27 @@ def _ff_run_async(coro, timeout=60):
     return box["v"]
 
 
+def _ff_oauth_ua():
+    try:
+        from xHeaders import Ua as _xh_ua
+        ua = _ff_run_async(_xh_ua(), timeout=5)
+        if ua:
+            return str(ua)
+    except Exception:
+        pass
+    return FF_OAUTH_UA
+
+
+def _ff_is_direct_token(uid):
+    u_val = str(uid or "").strip()
+    return (not u_val.isdigit()) or (len(u_val) >= 24)
+
+
 def _ff_oauth(uid, pw):
     try:
         r = requests.post(
             FF_OAUTH_URL,
-            headers={"Host": "100067.connect.garena.com", "User-Agent": FF_OAUTH_UA,
+            headers={"Host": "100067.connect.garena.com", "User-Agent": _ff_oauth_ua(),
                      "Content-Type": "application/x-www-form-urlencoded",
                      "Accept-Encoding": "gzip, deflate, br", "Connection": "close"},
             data={"uid": uid, "password": pw, "response_type": "token", "client_type": "2",
@@ -1160,7 +1176,8 @@ def _ff_oauth(uid, pw):
     oid, at = j.get("open_id"), j.get("access_token")
     plat = j.get("main_active_platform") or j.get("platform")
     if r.status_code != 200 or not oid or not at:
-        raise FFError("Garena rejected this UID/password (check credentials or rate limit)")
+        err_detail = j.get("error_description") or j.get("error") or f"HTTP {r.status_code}"
+        raise FFError(f"Garena rejected this UID/password ({err_detail})")
     return oid, at, (str(plat) if plat is not None else None)
 
 
@@ -1254,38 +1271,63 @@ def _ff_direct_login(uid, pw, bot_file):
     mod = _ff_login_module(bot_file)
     if mod is None:
         raise FFError("phone.py / pc.py not found next to main.py")
-    oid, at, plat = _ff_oauth(uid, pw)
+
+    u_val = str(uid).strip()
+    p_val = str(pw).strip()
+    is_direct_token = _ff_is_direct_token(u_val)
+
+    if is_direct_token:
+        oid, at = u_val, p_val
+        platform_candidates = ["4", "3", "8", "5", "11"]
+    else:
+        oid, at, plat = _ff_oauth(u_val, p_val)
+        platform_candidates = [str(plat or "4")]
+
     setter = getattr(mod, "set_platform_override", None)
-    try:
-        if setter:
-            setter(plat or "4")
-        payload = _ff_run_async(mod.EncRypTMajoRLoGin(oid, at, info["remote"]))
-    finally:
-        if setter:
-            try:
-                setter(None)
-            except Exception:
-                pass
-    if not payload:
-        raise FFError("login payload builder returned nothing")
-    headers = {
-        "Accept": "*/*", "Authorization": "Bearer ", "Content-Type": "application/x-www-form-urlencoded",
-        "ReleaseVersion": info["ob"],
-        "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
-        "X-GA": "v1 1", "X-GA-SV": str(int(time.time())), "X-Unity-Version": "2018.4.12f1",
-    }
-    try:
-        r = requests.post(info["login_url"] + "/MajorLogin", data=payload, headers=headers,
-                          timeout=15, verify=False)
-    except Exception as e:
-        raise FFError(f"MajorLogin unreachable: {type(e).__name__}")
-    if r.status_code != 200:
-        raise FFError(f"MajorLogin HTTP {r.status_code}")
-    raw = r.content
-    if len(raw) < 200:
-        raise FFError("MajorLogin rejected (banned account / bad token / stale game version)")
-    parsed = _ff_parse_major_login(raw[64:] if len(raw) > 64 else raw)
-    return parsed["token"], parsed["region"], parsed["account_uid"], "direct"
+    last_err = "MajorLogin failed"
+
+    for cand_plat in platform_candidates:
+        try:
+            if setter:
+                setter(cand_plat)
+            payload = _ff_run_async(mod.EncRypTMajoRLoGin(oid, at, info["remote"]))
+        finally:
+            if setter:
+                try:
+                    setter(None)
+                except Exception:
+                    pass
+
+        if not payload:
+            last_err = "login payload builder returned nothing"
+            continue
+
+        headers = {
+            "Accept": "*/*", "Authorization": "Bearer ", "Content-Type": "application/x-www-form-urlencoded",
+            "ReleaseVersion": info["ob"],
+            "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+            "X-GA": "v1 1", "X-GA-SV": str(int(time.time())), "X-Unity-Version": "2018.4.12f1",
+        }
+        try:
+            r = requests.post(info["login_url"] + "/MajorLogin", data=payload, headers=headers,
+                              timeout=15, verify=False)
+        except Exception as e:
+            last_err = f"MajorLogin unreachable: {type(e).__name__}"
+            continue
+
+        if r.status_code != 200:
+            last_err = f"MajorLogin HTTP {r.status_code}"
+            continue
+
+        raw = r.content
+        if len(raw) < 200:
+            last_err = "MajorLogin rejected (banned account / expired token / stale game version)"
+            continue
+
+        parsed = _ff_parse_major_login(raw[64:] if len(raw) > 64 else raw)
+        return parsed["token"], parsed["region"], parsed["account_uid"], "direct"
+
+    raise FFError(last_err)
 
 
 def _ff_fallback_login(uid, pw):
@@ -1332,16 +1374,19 @@ def ff_session(uid, pw, bot_file=None, force=False):
         try:
             token, region, acc_id, source = _ff_direct_login(uid, pw, bot_file)
         except FFError as direct_err:
+            if _ff_is_direct_token(uid):
+                raise FFError(f"OpenID/Token login failed: {direct_err}")
             print(f"[FF] direct login failed for {uid}: {direct_err} -> trying fallback API")
             try:
                 token, region, acc_id, source = _ff_fallback_login(uid, pw)
             except FFError as fb_err:
                 raise FFError(f"{direct_err}; fallback: {fb_err}")
         pl = _ff_jwt_payload(token)
+        raw_acc_id = pl.get("account_id") or acc_id or (uid if str(uid).isdigit() else 0)
         s = {
             "uid": uid, "pw": pw, "jwt": token,
             "region": (pl.get("noti_region") or pl.get("lock_region") or region or "BD").upper(),
-            "account_id": int(pl.get("account_id") or acc_id or uid or 0),
+            "account_id": int(raw_acc_id or 0),
             "nickname": str(pl.get("nickname") or "").strip(),
             "expires": float(pl.get("exp") or (time.time() + 6 * 3600)),
             "source": source, "created": time.time(),
@@ -9079,8 +9124,8 @@ def api_update_bot_creds():
     data = request.get_json(silent=True) or {}
     new_uid = str(data.get('uid') or '').strip()
     new_pw = str(data.get('pw') or '').strip()
-    if not re.fullmatch(r"[0-9A-Za-z_.@-]{1,128}", new_uid) or not re.fullmatch(r"[^\s'\"\\]{1,256}", new_pw):
-        return jsonify({'status': 'error', 'message': 'Invalid UID or password format'}), 400
+    if not re.fullmatch(r"[0-9A-Za-z_.@-]{1,256}", new_uid) or not re.fullmatch(r"[^\s'\"\\]{1,1024}", new_pw):
+        return jsonify({'status': 'error', 'message': 'Invalid UID/OpenID or Password/Token format'}), 400
     m = get_monitor(user_id)
     if not m:
         return jsonify({'status': 'error', 'message': 'Not configured'}), 400
