@@ -150,6 +150,7 @@ OWNER_PASSWORD = _kx_decode(_KA_P)
 DB_DOWNLOAD_PASSWORD = "MAHIRDB"
 
 monitors_lock = threading.Lock()
+reset_lock = threading.Lock()
 
 
 def get_db_connection():
@@ -1349,9 +1350,9 @@ def ff_session(uid, pw, bot_file=None, force=False):
         return s
 
 
-def _ff_post(sess, endpoint, body, ctype="application/x-www-form-urlencoded", ua=None):
+def _ff_post(sess, endpoint, body, ctype="application/x-www-form-urlencoded", ua=None, use_login_url=False, extra_headers=None):
     info = ff_version_info()
-    base = ff_client_url(sess["region"], info).rstrip("/")
+    base = (info["login_url"] if use_login_url else ff_client_url(sess["region"], info)).rstrip("/")
     headers = {
         "Authorization": f"Bearer {sess['jwt']}",
         "X-Unity-Version": "2018.4.11f1", "X-GA": "v1 1", "ReleaseVersion": info["ob"],
@@ -1359,6 +1360,8 @@ def _ff_post(sess, endpoint, body, ctype="application/x-www-form-urlencoded", ua
         "User-Agent": ua or "Dalvik/2.1.0 (Linux; Android 9)",
         "Connection": "Keep-Alive",
     }
+    if extra_headers:
+        headers.update(extra_headers)
     try:
         r = requests.post(f"{base}/{endpoint}", headers=headers, data=body, timeout=15, verify=False)
     except Exception as e:
@@ -1431,6 +1434,36 @@ def ff_action(uid, pw, bot_file, action, params=None, known_clan_id=None):
         sess, status, raw = ff_call(uid, pw, bot_file, "UpdateSocialBasicInfo", body,
                                     ua="UnityPlayer/2018.4.12f1")
         return _ff_result(status == 200, "Bio updated" if status == 200 else f"HTTP {status}", http=status)
+
+    if action == "nickname":
+        nick = str(p.get("nickname") or "").strip()
+        if not nick:
+            raise FFError("Nickname is empty")
+        nick = nick[:30]
+        body = _ff_encrypt(_pb_build([(1, nick), (2, 1)]))
+        sess, status, raw = ff_call(
+            uid, pw, bot_file, "MajorModifyNickname", body,
+            ua="UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+            use_login_url=True,
+            extra_headers={
+                "Accept": "*/*",
+                "X-GA-SV": str(int(time.time())),
+                "X-Unity-Version": "2018.4.12f1",
+            },
+        )
+        if status == 200:
+            new_name = nick
+            try:
+                dec_raw = raw
+                if dec_raw[:2] == b"\x1f\x8b":
+                    dec_raw = _ff_gzip.decompress(dec_raw)
+                dec = _ff_deep_decode(dec_raw) or {}
+                if isinstance(dec.get("1"), str) and dec.get("1").strip():
+                    new_name = dec["1"].strip()
+            except Exception:
+                pass
+            return _ff_result(True, f"Nickname changed to {new_name}", http=status, nickname=new_name)
+        return _ff_result(False, f"HTTP {status} (check name availability / length / rename card)", http=status)
 
     if action == "friend_list":
         sess, status, raw = ff_call(uid, pw, bot_file, "GetFriend",
@@ -1925,6 +1958,13 @@ class ProcessMonitor:
                                     print(f"[process_line error] {pe}")
                     except Exception as e:
                         print(f"[enqueue error user={self.user_id}] {e}")
+                    finally:
+                        if self.process is None or self.process.poll() is not None:
+                            self.is_running = False
+                            if self.desired_state == 'running':
+                                self.bot_status = "🟡 RECONNECTING"
+                            else:
+                                self.bot_status = "🔴 OFFLINE"
 
                 self.output_thread = threading.Thread(target=enqueue, daemon=True)
                 self.output_thread.start()
@@ -2016,6 +2056,8 @@ class ProcessMonitor:
 
     def get_status(self):
         self.update_logs()
+        if self.process and self.process.poll() is not None:
+            self.is_running = False
         uptime = "00:00:00"
         if self.is_running and self.start_time:
             uptime = str(datetime.now() - self.start_time).split('.')[0]
@@ -2121,6 +2163,13 @@ class ProcessMonitor:
                                     print(f"[process_line error] {pe}")
                     except Exception as e:
                         print(f"[enqueue error user={self.user_id}] {e}")
+                    finally:
+                        if self.process is None or self.process.poll() is not None:
+                            self.is_running = False
+                            if self.desired_state == 'running':
+                                self.bot_status = "🟡 RECONNECTING"
+                            else:
+                                self.bot_status = "🔴 OFFLINE"
 
                 self.output_thread = threading.Thread(target=enqueue, daemon=True)
                 self.output_thread.start()
@@ -2466,13 +2515,120 @@ def reset_all_bots():
       2) Delete expired bot files
       3) Start all eligible bots
     """
-    result = rebuild_all_bot_files(delete_expired=True)
-    success, fail, skipped = _start_all_eligible_bots()
+    with reset_lock:
+        result = rebuild_all_bot_files(delete_expired=True)
+        success, fail, skipped = _start_all_eligible_bots()
 
-    print(f"✅ Reset All complete: rebuilt={result['updated']}, "
-          f"expired_deleted={result['deleted_expired']}, "
-          f"started={success}, fail={fail}, skipped={skipped}")
-    return success, fail
+        print(f"✅ Reset All complete: rebuilt={result['updated']}, "
+              f"expired_deleted={result['deleted_expired']}, "
+              f"started={success}, fail={fail}, skipped={skipped}")
+        return success, fail
+
+
+def keep_all_bots_online_loop():
+    """
+    প্রতি ১০ সেকেন্ড পর পর সব bot ফাইল পরীক্ষা ও রিফ্রেশ করবে:
+    - প্যাকেজ expire না হওয়া পর্যন্ত (এবং owner/manual stop না থাকলে) কোনো error/glitch-এ বট বন্ধ হলেও
+      সাথে সাথে ফাইল recreate (যদি missing থাকে) ও restart করে 24/7 online রাখবে।
+    """
+    time.sleep(10)
+    while True:
+        try:
+            if not reset_lock.locked():
+                conn = get_db_connection()
+                c = conn.cursor()
+                c.execute('''SELECT id, username, admin_uid, bot_uid, bot_pw, bot_file,
+                                    bot_disabled_by_admin, bot_force_active, desired_bot_state
+                             FROM users
+                             WHERE is_admin=0 AND is_agent=0
+                               AND bot_uid IS NOT NULL AND bot_uid != ''
+                               AND bot_pw  IS NOT NULL AND bot_pw  != '' ''')
+                rows = c.fetchall()
+                conn.close()
+
+                global_stop = get_global_stop()
+
+                for user_id, username, admin_uid, bot_uid, bot_pw, bot_file, disabled, force_active, desired_state in rows:
+                    try:
+                        sub = check_subscription_status(user_id)
+                        if sub['status'] == 'expired':
+                            expire_user_bot(user_id)
+                            continue
+
+                        if disabled:
+                            continue
+
+                        if global_stop and not force_active:
+                            continue
+
+                        if (desired_state or 'running') != 'running':
+                            continue
+
+                        if not bot_file:
+                            safe_name = sanitize_filename(username)
+                            bot_file = f"{safe_name}_mahir.py"
+                            bot_path = os.path.join(USER_BOTS_DIR, bot_file)
+                        else:
+                            bot_path = bot_file if os.path.dirname(bot_file) else os.path.join(USER_BOTS_DIR, bot_file)
+
+                        if not os.path.exists(bot_path):
+                            if not os.path.exists(MAHIR_SOURCE):
+                                with open(MAHIR_SOURCE, 'w') as f:
+                                    f.write("# Mahir Bot\nUid, Pw = 'default', 'default'\nADMIN_UIDS = []\n")
+                            shutil.copy2(MAHIR_SOURCE, bot_path)
+                            ok, _ = inject_credentials_into_bot_file(
+                                bot_path, bot_uid, bot_pw, parse_admin_uids(admin_uid)
+                            )
+                            if ok:
+                                try:
+                                    conn2 = get_db_connection()
+                                    conn2.execute('UPDATE users SET bot_file=?, bot_status="configured" WHERE id=?',
+                                                  (os.path.basename(bot_path), user_id))
+                                    conn2.commit()
+                                    conn2.close()
+                                except Exception:
+                                    pass
+
+                        if not os.path.exists(bot_path):
+                            continue
+
+                        need_start = False
+                        with monitors_lock:
+                            m = monitors.get(user_id)
+                            if m is None:
+                                m = ProcessMonitor(user_id, bot_path)
+                                monitors[user_id] = m
+                                need_start = True
+                            else:
+                                proc_alive = (m.process is not None and m.process.poll() is None)
+                                if not proc_alive or not m.is_running:
+                                    need_start = True
+
+                        if need_start:
+                            m.last_restart_reason = 'WATCHDOG_10S_RECOVER'
+                            if m.start_process():
+                                with m.lock:
+                                    m.restart_count += 1
+                                print(f"🔄 [10s Watchdog] Offline bot revived: user_id={user_id} ({username})")
+                    except Exception as ue:
+                        print(f"[10s Watchdog] user {user_id} error: {ue}")
+        except Exception as e:
+            print(f"[10s Watchdog] loop error: {e}")
+        time.sleep(10)
+
+
+def hourly_reset_all_bots_loop():
+    """
+    প্রতি ১ ঘণ্টা (3600 সেকেন্ড) পর পর সব বট ফাইল Reset & Restart করবে।
+    """
+    while True:
+        time.sleep(3600)
+        try:
+            print("\n⏰ [1-Hour Auto Reset] Resetting all bot files...")
+            success, fail = reset_all_bots()
+            print(f"✅ [1-Hour Auto Reset] Complete: started={success}, fail={fail}\n")
+        except Exception as e:
+            print(f"❌ [1-Hour Auto Reset] error: {e}")
 
 
 # ============================================================
@@ -5694,32 +5850,22 @@ USER_PANEL_HTML = '''<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/
     <form method="POST" action="/configure" class="config-form" id="configForm" onsubmit="return onDeploySubmit()">
       <input type="hidden" name="deploy_mode" id="deploy_mode" value="manual"/>
 
-      <!-- ✅ AUTO MODE: Bot Name comes FIRST -->
-      <div id="field-bot-name" style="display:none;">
-        <label style="color:var(--gold2);font-weight:600;margin-bottom:6px;display:block;">Bot Name (prefix)</label>
-        <input type="text" name="bot_name" placeholder="e.g. MAHIR_TCP" value="{{ session.get('username','MAHIR') }}"/>
+      <!-- ✅ AUTO MODE: Bot Account Name -->
+      <div id="field-bot-name" style="display:none;padding:16px;border-radius:16px;background:linear-gradient(135deg,rgba(133,64,245,.14),rgba(0,200,255,.08));border:1px solid rgba(133,64,245,.35);">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;">
+          <div style="width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,#8b5cf6,#ec4899);display:flex;align-items:center;justify-content:center;color:#fff;font-size:.95rem;"><i class="fas fa-robot"></i></div>
+          <div>
+            <div style="font-weight:800;color:#fff;font-size:.92rem;">Bot Account Name</div>
+            <div style="font-size:.72rem;color:var(--muted);">অ্যাকাউন্টের নাম দিন (ডিফল্ট: MAHIR ㅤTCP)</div>
+          </div>
+        </div>
+        <input type="text" name="bot_name" placeholder="MAHIR ㅤTCP" value="MAHIR ㅤTCP" style="width:100%;background:rgba(0,0,0,.55);border:1px solid rgba(0,200,255,.35);color:#fff;padding:12px 14px;border-radius:12px;font-weight:600;"/>
       </div>
 
       <!-- ✅ Admin UID (always shown) -->
       <div id="field-admin-uid">
         <label style="color:var(--gold2);font-weight:600;margin-bottom:6px;display:block;">Admin UID</label>
         <input type="text" name="admin_uid" placeholder="e.g. 1120167200" required/>
-      </div>
-
-      <!-- ✅ AUTO MODE: Guild ID -->
-      <div id="field-guild-id" style="display:none;">
-        <label style="color:var(--gold2);font-weight:600;margin-bottom:6px;display:block;">Guild ID</label>
-        <input type="text" name="guild_id" placeholder="e.g. 3087207343 (optional)"/>
-      </div>
-
-      <!-- ✅ AUTO MODE: Server / Region -->
-      <div id="field-region" style="display:none;">
-        <label style="color:var(--gold2);font-weight:600;margin-bottom:6px;display:block;">Server / Region</label>
-        <select name="region" style="width:100%;padding:10px;border-radius:8px;background:#0a0a0f;color:#fff;border:1px solid rgba(245,200,66,.3);">
-          <option value="BD">BD — Bangladesh</option>
-          <option value="IND">IND — India</option>
-          <option value="PK">PK — Pakistan</option>
-        </select>
       </div>
 
       <!-- ✅ MANUAL MODE: Bot UID -->
@@ -5736,7 +5882,7 @@ USER_PANEL_HTML = '''<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/
 
       <!-- ✅ AUTO MODE: Status hint -->
       <div id="field-auto-status" style="display:none;" class="config-status">
-        <i class="fas fa-bolt"></i> Auto: Account create → Bio → Guild request → Bot file → Start
+        <i class="fas fa-bolt"></i> Auto: Account create → Bio → Bot file → Start
       </div>
 
       <button type="submit" class="btn btn-gold btn-block" id="deployBtn"><i class="fas fa-play"></i> Deploy Bot</button>
@@ -5757,16 +5903,12 @@ USER_PANEL_HTML = '''<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/
     if(mode === 'auto'){
       show('field-bot-name', true);
       show('field-admin-uid', true);
-      show('field-guild-id', true);
-      show('field-region', true);
       show('field-auto-status', true);
       show('field-bot-uid', false);
       show('field-bot-pw', false);
     } else {
       show('field-bot-name', false);
       show('field-admin-uid', true);
-      show('field-guild-id', false);
-      show('field-region', false);
       show('field-auto-status', false);
       show('field-bot-uid', true);
       show('field-bot-pw', true);
@@ -5939,40 +6081,37 @@ USER_PANEL_HTML = '''<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/
 
 <!-- Recreate Bot Modal -->
 <div class="modal-overlay" id="recreateModal">
-  <div class="modal-box" style="max-width:420px;">
+  <div class="modal-box" style="max-width:440px;background:linear-gradient(145deg,#111126,#090913);border:1px solid rgba(0,200,255,.35);box-shadow:0 0 40px rgba(133,64,245,.25);">
     <button class="modal-close" onclick="closeRecreateModal()">&times;</button>
-    <div class="modal-title"><i class="fas fa-magic" style="color:var(--purple);"></i> Recreate Bot Account</div>
-    <p style="color:var(--muted);font-size:.82rem;margin-bottom:15px;">নতুন FF account create → bio → guild request → bot file + DB update → restart</p>
-    <form method="POST" action="/user/recreate_bot" onsubmit="return confirm('নতুন account create হবে এবং bot restart হবে। Continue?') && (this.querySelector('button').disabled=true, document.getElementById('recreate-overlay').style.display='block', true);">
-      <div style="margin-bottom:12px;">
-        <label style="color:var(--gold2);font-weight:600;display:block;margin-bottom:6px;font-size:.85rem;">Bot Name Prefix</label>
-        <input type="text" name="bot_name" value="MAHIR_TCP" placeholder="MAHIR_TCP" style="width:100%;padding:10px;border-radius:8px;background:#0a0a0f;color:#fff;border:1px solid rgba(245,200,66,.3);"/>
+    <div style="text-align:center;margin-bottom:18px;">
+      <div style="width:58px;height:58px;margin:0 auto 12px;border-radius:18px;background:linear-gradient(135deg,#00C8FF,#8540F5,#ec4899);display:flex;align-items:center;justify-content:center;font-size:1.6rem;color:#fff;box-shadow:0 8px 25px rgba(133,64,245,.4);">
+        <i class="fas fa-magic"></i>
       </div>
-      <div style="margin-bottom:12px;">
-        <label style="color:var(--gold2);font-weight:600;display:block;margin-bottom:6px;font-size:.85rem;">Guild ID (Optional)</label>
-        <input type="text" name="guild_id" placeholder="e.g., 3087207343" style="width:100%;padding:10px;border-radius:8px;background:#0a0a0f;color:#fff;border:1px solid rgba(245,200,66,.3);"/>
+      <div class="modal-title" style="justify-content:center;margin-bottom:6px;font-size:1.35rem;">Recreate Bot Account</div>
+      <p style="color:var(--muted);font-size:.82rem;line-height:1.5;">নতুন Free Fire অ্যাকাউন্ট তৈরি → Auto Bio → Bot File আপডেট → অটো স্টার্ট</p>
+    </div>
+
+    <form method="POST" action="/user/recreate_bot" onsubmit="return confirm('নতুন account create হবে এবং bot restart হবে। Continue?') && (this.querySelector('button[type=submit]').disabled=true, document.getElementById('recreate-overlay').style.display='block', true);">
+      <div style="padding:16px;border-radius:16px;background:rgba(0,0,0,.38);border:1px solid rgba(245,200,66,.18);margin-bottom:18px;">
+        <label style="color:#FFE28A;font-weight:700;display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:.88rem;">
+          <i class="fas fa-user-tag" style="color:#00C8FF;"></i> Bot Account Name
+        </label>
+        <input type="text" name="bot_name" value="MAHIR ㅤTCP" placeholder="MAHIR ㅤTCP" required
+               style="width:100%;padding:13px 16px;border-radius:12px;background:rgba(8,8,18,.9);color:#fff;border:1px solid rgba(0,200,255,.35);font-size:.98rem;font-weight:600;letter-spacing:.4px;"/>
+        <div style="margin-top:8px;font-size:.73rem;color:var(--muted);display:flex;align-items:center;gap:6px;">
+          <i class="fas fa-sparkles" style="color:#F5C842;"></i> ডিফল্ট নাম: <code style="color:#00FF9C;">MAHIR ㅤTCP</code>
+        </div>
       </div>
-      <div style="margin-bottom:20px;">
-        <label style="color:var(--gold2);font-weight:600;display:block;margin-bottom:6px;font-size:.85rem;">Server / Region</label>
-        <select name="region" style="width:100%;padding:10px;border-radius:8px;background:#0a0a0f;color:#fff;border:1px solid rgba(245,200,66,.3);">
-          <option value="BD">BD — Bangladesh</option>
-          <option value="IND">IND — India</option>
-          <option value="PK">PK — Pakistan</option>
-          <option value="ID">ID — Indonesia</option>
-          <option value="VN">VN — Vietnam</option>
-          <option value="TH">TH — Thailand</option>
-          <option value="SG">SG — Singapore</option>
-          <option value="BR">BR — Brazil</option>
-          <option value="NA">NA — North America</option>
-          <option value="US">US — United States</option>
-        </select>
-      </div>
-      <button type="submit" class="btn btn-gold btn-block" style="padding:12px;"><i class="fas fa-check"></i> Confirm & Recreate</button>
+
+      <button type="submit" class="btn btn-gold btn-block" style="padding:14px;font-size:.96rem;border-radius:14px;background:linear-gradient(120deg,#00C8FF,#8540F5,#ec4899);color:#fff;">
+        <i class="fas fa-bolt"></i> Confirm &amp; Recreate Account
+      </button>
     </form>
-    <div id="recreate-overlay" style="display:none;margin-top:16px;padding:16px;border-radius:12px;background:rgba(139,92,246,.1);border:1px solid rgba(139,92,246,.4);text-align:center;">
-      <div style="width:30px;height:30px;border:3px solid transparent;border-top-color:#8b5cf6;border-radius:50%;margin:0 auto 10px;animation:spin 1s linear infinite;"></div>
-      <div style="font-weight:700;color:#c4b5fd;font-size:.85rem;">Creating account...</div>
-      <div style="font-size:.75rem;color:#888;margin-top:4px;">This may take 30-90 seconds</div>
+
+    <div id="recreate-overlay" style="display:none;margin-top:16px;padding:18px;border-radius:14px;background:rgba(139,92,246,.12);border:1px solid rgba(139,92,246,.45);text-align:center;">
+      <div style="width:32px;height:32px;border:3px solid transparent;border-top-color:#00C8FF;border-right-color:#8b5cf6;border-radius:50%;margin:0 auto 10px;animation:spin .85s linear infinite;"></div>
+      <div style="font-weight:700;color:#c4b5fd;font-size:.88rem;">Creating New Account...</div>
+      <div style="font-size:.75rem;color:var(--muted);margin-top:4px;">অপেক্ষা করুন (৩০–৯০ সেকেন্ড লাগতে পারে)</div>
     </div>
   </div>
 </div>
@@ -6179,7 +6318,7 @@ document.getElementById('adminModal') && document.getElementById('adminModal').a
 function updateAdminUIDs(){var input=document.getElementById('adminUidsInput').value;var uids=input.split(',').map(function(s){return s.trim();}).filter(function(s){return s;});if(!uids.length){showNotification('Enter UIDs','error');return;}var btn=document.getElementById('adminUidsBtn');setLoading(btn,true);fetch('/api/admin_uids',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uids:uids})}).then(function(r){return r.json();}).then(function(data){setLoading(btn,false);if(data.status==='success'){showNotification('Updated!','success');setTimeout(updateUI,3000);}else showNotification('Failed','error');});}
 function updateBotCreds(){var uid=document.getElementById('botUidInput').value.trim();var pw=document.getElementById('botPwInput').value.trim();if(!uid||!pw){showNotification('Fill both','error');return;}var btn=document.getElementById('botCredsBtn');setLoading(btn,true);fetch('/api/bot_creds',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:uid,pw:pw})}).then(function(r){return r.json();}).then(function(data){setLoading(btn,false);if(data.status==='success'){showNotification('Updated!','success');setTimeout(updateUI,3000);amAfterCreds();}else showNotification('Failed','error');});}
 var AM={cur:'add',busy:false,friends:[],hist:[],tries:0};
-var AM_ORDER=['add','remove','friend_list','guild_join','guild_leave','equip_emote','bio'];
+var AM_ORDER=['add','remove','friend_list','guild_join','guild_leave','equip_emote','bio','nickname'];
 var AM_DEF={
  add:{t:'Add Friend',ic:'fa-user-plus',d:'Send a friend request from the bot account.',f:[{k:'friend_uid',l:'Friend UID',ph:'e.g. 1234567890',m:'n'}],b:'Send Request'},
  remove:{t:'Remove Friend',ic:'fa-user-minus',d:'Remove a player from the bot friend list.',f:[{k:'friend_uid',l:'Friend UID',ph:'e.g. 1234567890',m:'n'}],b:'Remove Friend',c:'Remove this friend?'},
@@ -6187,7 +6326,8 @@ var AM_DEF={
  guild_join:{t:'Join Guild',ic:'fa-shield-alt',d:'Send a join request to a guild.',f:[{k:'guild_id',l:'Guild ID',ph:'e.g. 3000000000',m:'n'}],b:'Join Guild'},
  guild_leave:{t:'Leave Guild',ic:'fa-sign-out-alt',d:'Leave the current guild. The Guild ID is optional.',f:[{k:'guild_id',l:'Guild ID (optional)',ph:'auto-detect',m:'n',opt:1}],b:'Leave Guild',c:'Leave the guild now?'},
  equip_emote:{t:'Equip Emote',ic:'fa-smile',d:'Equip the bot emote.',f:[],b:'Equip Emote'},
- bio:{t:'Auto Bio',ic:'fa-magic',d:'Apply the official auto bio to your bot account.',f:[],b:'Apply Auto Bio'}
+ bio:{t:'Auto Bio',ic:'fa-magic',d:'Apply the official auto bio to your bot account.',f:[],b:'Apply Auto Bio'},
+ nickname:{t:'Change Name',ic:'fa-id-badge',d:'Change the Free Fire nickname of your bot account.',f:[{k:'nickname',l:'New Nickname',ph:'e.g. MAHIR ㅤTCP'}],b:'Change Nickname'}
 };
 function amEl(id){return document.getElementById(id);}
 function amEsc(v){return escapeHtml(String(v==null?'':v));}
@@ -7920,9 +8060,9 @@ def configure_bot():
     deploy_mode = (request.form.get('deploy_mode') or 'manual').strip().lower()
     admin_uid = (request.form.get('admin_uid') or '').strip()
     username = session['username']
-    guild_id = (request.form.get('guild_id') or '').strip()
-    bot_name = (request.form.get('bot_name') or username).strip()
-    region = (request.form.get('region') or get_default_region()).strip().upper() or 'BD'
+    guild_id = ''
+    bot_name = (request.form.get('bot_name') or 'MAHIR ㅤTCP').strip() or 'MAHIR ㅤTCP'
+    region = get_default_region()
 
     if deploy_mode == 'auto':
         if not admin_uid:
@@ -8053,9 +8193,9 @@ def user_recreate_bot():
         flash('Auto-create module unavailable', 'error')
         return redirect(url_for('user_dashboard'))
 
-    bot_name = (request.form.get('bot_name') or 'MAHIR_TCP').strip().replace(' ', '_')
-    guild_id = (request.form.get('guild_id') or '').strip()
-    region = (request.form.get('region') or get_default_region()).strip().upper() or 'BD'
+    bot_name = (request.form.get('bot_name') or 'MAHIR ㅤTCP').strip() or 'MAHIR ㅤTCP'
+    guild_id = ''
+    region = get_default_region()
 
     conn = get_db_connection()
     c = conn.cursor()
@@ -8973,7 +9113,7 @@ def api_update_bot_creds():
 #  ACCOUNT MANAGEMENT API  (direct game-server calls, JWT from uid/pw)
 # ============================================================
 ACCT_MIN_GAP = {'add': 1.5, 'remove': 1.0, 'friend_list': 2.0, 'guild_join': 3.0,
-                'guild_leave': 3.0, 'equip_emote': 3.0, 'bio': 5.0}
+                'guild_leave': 3.0, 'equip_emote': 3.0, 'bio': 5.0, 'nickname': 3.0}
 _ACCT_RATE = {}
 _ACCT_RATE_LOCK = threading.Lock()
 _IDENT_TRY = {}
@@ -9004,8 +9144,19 @@ def _run_account_action(ctx, action, params):
         clan = m.bot_clan_id
     res = ff_action(ctx['uid'], ctx['pw'], ctx['bot_file'], action, params,
                     known_clan_id=clan if str(clan).isdigit() else None)
+    if action == 'nickname' and res.get('ok') and res.get('nickname'):
+        new_name = res['nickname']
+        with m.lock:
+            m.bot_name = new_name
+        try:
+            conn = get_db_connection()
+            conn.execute("UPDATE users SET bot_name=?, bot_name_uid=? WHERE id=?", (new_name, str(ctx['uid']), ctx['user_id']))
+            conn.commit()
+            conn.close()
+        except Exception:
+            pass
     try:
-        ff_sync_identity(ctx['user_id'], ctx['uid'], ctx['pw'], ctx['bot_file'], force=False)
+        ff_sync_identity(ctx['user_id'], ctx['uid'], ctx['pw'], ctx['bot_file'], force=(action == 'nickname'))
     except Exception:
         pass
     return res
@@ -9030,7 +9181,8 @@ def api_account_action():
         params = {'bio': get_auto_bio()}
     else:
         params = {'friend_uid': data.get('friend_uid') or data.get('uid'),
-                  'guild_id': data.get('guild_id'), 'bio': data.get('bio')}
+                  'guild_id': data.get('guild_id'), 'bio': data.get('bio'),
+                  'nickname': data.get('nickname')}
     try:
         res = _run_account_action(ctx, action, params)
     except FFError as e:
@@ -9357,6 +9509,8 @@ if __name__ == '__main__':
 
     threading.Thread(target=startup_launch_all_bots, daemon=True).start()
     threading.Thread(target=cleanup_trial_keys, daemon=True).start()
+    threading.Thread(target=keep_all_bots_online_loop, daemon=True).start()
+    threading.Thread(target=hourly_reset_all_bots_loop, daemon=True).start()
 
     print("""
     ╔══════════════════════════════════════════════════════════╗
