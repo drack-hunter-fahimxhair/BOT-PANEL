@@ -34,11 +34,11 @@ for _d in (PHOTO_DIR, STATIC_PHOTO_DIR):
 
 # Common packages that bots often need (auto-detect + quick install)
 COMMON_BOT_PACKAGES = [
-    "edge_tts", "PyJWT", "google-play-scraper", "httpx", "aiohttp",
+    "PyJWT", "google-play-scraper", "httpx", "aiohttp",
     "pycryptodome", "protobuf", "protobuf-decoder", "colorama", "psutil",
-    "requests", "flask", "pillow", "numpy", "gtts", "playsound",
+    "requests", "flask", "pillow", "numpy",
     "websocket-client", "python-socketio", "fastapi", "uvicorn",
-]
+] #বাদ দিবে: edge_tts, gtts, playsound
 
 def pip_install(packages, upgrade=False, quiet=True):
     """Install one or more packages via pip. Returns (ok, message)."""
@@ -66,23 +66,21 @@ def pip_install(packages, upgrade=False, quiet=True):
 
 
 def install_dependencies():
+    import importlib.util as _iu
     required_pkgs = [
         "colorama", "psutil", "flask", "requests",
         "httpx", "aiohttp", "pycryptodome", "protobuf-decoder", "google-play-scraper",
-        "PyJWT", "edge-tts",
-    ]
+        "PyJWT",
+    ] #বাদ দিবে: edge-tts
     import_map = {
         "pycryptodome": "Crypto",
         "protobuf-decoder": "protobuf_decoder",
         "google-play-scraper": "google_play_scraper",
-        "edge-tts": "edge_tts",
         "PyJWT": "jwt",
     }
     for pkg in required_pkgs:
         mod = import_map.get(pkg, pkg.replace("-", "_"))
-        try:
-            __import__(mod)
-        except ImportError:
+        if _iu.find_spec(mod) is None:
             try:
                 print(f"[DEPS] Installing missing: {pkg}")
                 subprocess.check_call([sys.executable, "-m", "pip", "install", pkg, "--quiet"], timeout=120)
@@ -845,7 +843,7 @@ def check_all_expired_bots():
         time.sleep(15)
 
 
-threading.Thread(target=check_all_expired_bots, daemon=True).start()
+#বাদ দিবে: threading.Thread(target=check_all_expired_bots, daemon=True).start() — keep_all_bots_online_loop প্রতি ১০ সেকেন্ডে এটি করে
 
 
 # ============================================================
@@ -1616,10 +1614,10 @@ class ProcessMonitor:
         self.full_history = []
         self.error_lines = []
         self.message_info_lines = []
-        self.max_display_lines = 500
-        self.max_history_lines = 5000
-        self.max_error_lines = 1000
-        self.max_message_lines = 500
+        self.max_display_lines = 200
+        self.max_history_lines = 1000 #বাদ দিবে: 5000 -> 1000 (RAM কমাতে)
+        self.max_error_lines = 200
+        self.max_message_lines = 100
         self.lock = threading.Lock()
         self.output_queue = Queue()
         self.output_thread = None
@@ -1657,9 +1655,7 @@ class ProcessMonitor:
         self.auto_restart_running = False
         self.auto_restart_thread = None
 
-        self.watchdog_running = True
-        self.watchdog_thread = threading.Thread(target=self._expiry_watchdog, daemon=True)
-        self.watchdog_thread.start()
+        self.watchdog_running = False #বাদ দিবে: প্রতি বটের আলাদা watchdog থ্রেড দরকার নেই
 
     def _load_desired_state(self):
         try:
@@ -1870,7 +1866,7 @@ class ProcessMonitor:
                     self.account_info_found = True
             return
 
-        if self.banner_received:
+        if self.banner_received and self.bot_by in ('N/A', '', None): #বাদ দিবে: সব লাইনে বারবার regex চালানো বন্ধ
             d = self.parse_banner(clean)
             if d:
                 with self.lock:
@@ -2022,7 +2018,7 @@ class ProcessMonitor:
                     self.bot_status = "🔴 CRASHED"
                     return False
 
-                self._trigger_start_bio()
+                #বাদ দিবে: self._trigger_start_bio() (রিস্টার্টে অযথা অটো-বায়ো ও PlayStore কল বন্ধ)
                 return True
             except Exception as e:
                 self.output_lines.append(f"Error: {str(e)}")
@@ -2107,7 +2103,7 @@ class ProcessMonitor:
         if self.is_running and self.start_time:
             uptime = str(datetime.now() - self.start_time).split('.')[0]
         try:
-            cpu = psutil.cpu_percent(interval=0.5)
+            cpu = psutil.cpu_percent(interval=None)
             ram = psutil.virtual_memory().percent
             try: disk = psutil.disk_usage('/').percent
             except: disk = psutil.disk_usage(os.path.expanduser("~")).percent
@@ -2120,8 +2116,9 @@ class ProcessMonitor:
             'is_running': self.is_running, 'process_name': os.path.basename(self.process_name),
             'uptime': uptime, 'script_remaining': 'No Limit', 'cpu': cpu, 'ram': ram, 'disk': disk,
             'restart_count': self.restart_count, 'logs': self.output_lines[-200:],
-            'full_logs': self.full_history, 'error_logs': self.error_lines[-200:],
-            'message_history': self.message_info_lines[-50:], 'bot_uid': self.bot_uid,
+            #বাদ দিবে: 'full_logs' প্রতি পোলিংয়ে পাঠানো বাদ (Export আলাদা আছে)
+            'error_logs': self.error_lines[-100:],
+            'message_history': self.message_info_lines[-30:], 'bot_uid': self.bot_uid,
             'bot_name': self.bot_name, 'bot_status': self.bot_status, 'bot_region': self.bot_region,
             'bot_clan_id': self.bot_clan_id,
             'bot_server': self.bot_server, 'bot_chat_server': self.bot_chat_server,
@@ -2218,7 +2215,7 @@ class ProcessMonitor:
 
                 self.output_thread = threading.Thread(target=enqueue, daemon=True)
                 self.output_thread.start()
-                self._trigger_start_bio()
+                #বাদ দিবে: self._trigger_start_bio() (রিস্টার্টে অযথা অটো-বায়ো ও PlayStore কল বন্ধ)
                 return True
             except Exception as e:
                 self.output_lines.append(f"Error: {str(e)}")
@@ -2543,6 +2540,7 @@ def _start_all_eligible_bots():
             m.last_restart_reason = 'REBUILD_RESTART'
             if m.start_process():
                 success += 1
+                time.sleep(0.3)
             else:
                 fail += 1
         except Exception as e:
@@ -5047,45 +5045,7 @@ document.addEventListener('DOMContentLoaded', function () {
 });
 </script>
 {% endif %}
-<script>
-// Voice greeting + soft click sounds
-(function(){
-  function speak(text){
-    try{
-      if(!window.speechSynthesis) return;
-      window.speechSynthesis.cancel();
-      var u = new SpeechSynthesisUtterance(text);
-      u.lang = 'en-US';
-      u.rate = 0.95;
-      u.pitch = 1.05;
-      window.speechSynthesis.speak(u);
-    }catch(e){}
-  }
-  function playBeep(){
-    try{
-      var ctx = new (window.AudioContext||window.webkitAudioContext)();
-      var o = ctx.createOscillator();
-      var g = ctx.createGain();
-      o.connect(g); g.connect(ctx.destination);
-      o.frequency.value = 880; o.type = 'sine';
-      g.gain.setValueAtTime(0.08, ctx.currentTime);
-      g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime+0.25);
-      o.start(); o.stop(ctx.currentTime+0.25);
-    }catch(e){}
-  }
-  document.addEventListener('DOMContentLoaded', function(){
-    {% if just_logged_in %}
-    setTimeout(function(){
-      playBeep();
-      speak("Welcome {{ voice_name or 'Owner' }}. Mahir TCP Panel is ready.");
-    }, 600);
-    {% endif %}
-    document.querySelectorAll('button, .btn').forEach(function(b){
-      b.addEventListener('click', function(){ playBeep(); }, {passive:true});
-    });
-  });
-})();
-</script>
+<!-- #বাদ দিবে: Owner Voice greeting & click beep removed -->
 </body></html>'''
 
 
@@ -6512,16 +6472,9 @@ function updateUI(){
     if(data.message_history){var m=data.message_history.slice().reverse().map(function(msg){var pfp=msg.data.pfp_url&&msg.data.pfp_url!=='N/A'?msg.data.pfp_url:'';var pfpHtml=pfp?'<img class="message-pfp" src="'+escapeHtml(pfp)+'" alt="PFP" onerror="this.style.display=\\'none\\'"/>':'<div class="message-pfp" style="display:flex;align-items:center;justify-content:center;font-size:1.2rem;color:var(--gold);">👤</div>';return '<div class="message-card">'+pfpHtml+'<div class="message-body"><div class="message-header"><span class="message-sender">'+escapeHtml(msg.data.nickname)+'</span><span class="message-time">'+escapeHtml(msg.timestamp)+'</span></div><div class="message-meta"><span class="message-label">UID:</span><span class="message-value">'+escapeHtml(msg.data.sender_uid)+'</span><span class="message-label">Message:</span><span class="message-value">'+escapeHtml(msg.data.message)+'</span>'+(msg.data.guild_name&&msg.data.guild_name!=='N/A'?'<span class="message-label">Guild:</span><span class="message-value">'+escapeHtml(msg.data.guild_name)+'</span>':'')+'</div></div></div>';}).join('');var mb=document.getElementById('messageHistory');if(mb)mb.innerHTML=m;}
     if(performanceChart&&data.cpu_history){performanceChart.data.datasets[0].data=data.cpu_history;performanceChart.data.datasets[1].data=data.ram_history;performanceChart.update('none');}
   });}
-setInterval(updateUI,1500);updateUI();
+setInterval(updateUI,4000);updateUI();
 (function(){var btn=document.getElementById('colorModeBtn');if(btn)btn.innerHTML=colorMode?'<i class="fas fa-palette"></i> Color ON':'<i class="fas fa-palette"></i> Color OFF';})();
-// Voice greeting after login
-(function(){
-  function speak(text){try{if(!window.speechSynthesis)return;window.speechSynthesis.cancel();var u=new SpeechSynthesisUtterance(text);u.lang='en-US';u.rate=0.95;window.speechSynthesis.speak(u);}catch(e){}}
-  function playBeep(){try{var ctx=new(window.AudioContext||window.webkitAudioContext)();var o=ctx.createOscillator();var g=ctx.createGain();o.connect(g);g.connect(ctx.destination);o.frequency.value=880;o.type='sine';g.gain.setValueAtTime(0.08,ctx.currentTime);g.gain.exponentialRampToValueAtTime(0.001,ctx.currentTime+0.25);o.start();o.stop(ctx.currentTime+0.25);}catch(e){}}
-  {% if just_logged_in %}
-  setTimeout(function(){playBeep();speak("Welcome {{ voice_name or 'User' }}. Your Mahir bot panel is ready.");},700);
-  {% endif %}
-})();
+// #বাদ দিবে: User Voice greeting & AudioContext removed
 </script></body></html>'''
 
 
